@@ -120,7 +120,8 @@ function cleanGender(v) {
 }
 function cleanIdentity(v) {
     const s = String(v || '').trim();
-    return ['社友', '寶尊眷', '子女'].includes(s) ? s : '社友';
+    // 「來賓」可上場計分但不列入任何排名
+    return ['社友', '寶尊眷', '子女', '來賓'].includes(s) ? s : '社友';
 }
 
 /** 把前端的 player 物件轉成資料表欄位（完整覆寫用） */

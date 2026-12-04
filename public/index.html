@@ -455,10 +455,11 @@
                 </div>
                 <div class="block">
                     <span class="text-[11px] font-black text-slate-600">身份</span>
-                    <div class="mt-1 grid grid-cols-3 gap-1" id="pem-identity-group">
+                    <div class="mt-1 grid grid-cols-4 gap-1" id="pem-identity-group">
                         <button type="button" data-val="社友" onclick="pemPick('identity','社友')" class="py-2 rounded-xl border-2 text-[11px] font-black transition-all">社友</button>
                         <button type="button" data-val="寶尊眷" onclick="pemPick('identity','寶尊眷')" class="py-2 rounded-xl border-2 text-[11px] font-black transition-all">寶尊眷</button>
                         <button type="button" data-val="子女" onclick="pemPick('identity','子女')" class="py-2 rounded-xl border-2 text-[11px] font-black transition-all">子女</button>
+                        <button type="button" data-val="來賓" onclick="pemPick('identity','來賓')" class="py-2 rounded-xl border-2 text-[11px] font-black transition-all" title="來賓不列入成績">來賓</button>
                     </div>
                 </div>
             </div>
@@ -2678,7 +2679,7 @@
                                         class="w-full bg-transparent outline-none text-xs font-bold text-slate-800 placeholder:text-slate-400 placeholder:font-normal">
                                 </div>
 
-                                <!-- 身份 (Identity: 社友 / 寶尊眷 / 子女) -->
+                                <!-- 身份 (Identity: 社友 / 寶尊眷 / 子女 / 來賓-不列入成績) -->
                                 <div class="flex items-center bg-slate-50 px-2 py-1.5 rounded-xl border border-slate-200 focus-within:border-purple-400 focus-within:bg-purple-50/40 transition-all">
                                     <span class="text-xs font-black text-purple-800 mr-1 shrink-0">身份:</span>
                                     <select ${isAssistantScorekeeper ? 'disabled' : ''}
@@ -2687,6 +2688,7 @@
                                         <option value="社友" ${(player.identity || '社友') === '社友' ? 'selected' : ''}>社友 👔</option>
                                         <option value="寶尊眷" ${player.identity === '寶尊眷' ? 'selected' : ''}>寶尊眷 💐</option>
                                         <option value="子女" ${player.identity === '子女' ? 'selected' : ''}>子女 🧒</option>
+                                        <option value="來賓" ${player.identity === '來賓' ? 'selected' : ''}>來賓 🎟️ (不列入成績)</option>
                                     </select>
                                 </div>
                             </div>
@@ -2858,7 +2860,7 @@
                 const nameDisplay = p.name ? p.name : (p.nickname ? p.nickname : `選手 P${pNum}`);
                 const tagTitle = p.title ? `<span class="bg-amber-100 text-amber-800 text-[10px] px-1.5 py-0.5 rounded font-black border border-amber-300">${p.title}</span>` : '';
                 const tagNick = p.nickname ? `<span class="text-xs font-bold text-slate-600">(${p.nickname})</span>` : '';
-                const tagId = `<span class="text-[10px] px-1.5 py-0.5 rounded font-bold ${p.identity === '寶尊眷' ? 'bg-purple-100 text-purple-700' : (p.identity === '子女' ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-600')}">${p.identity || '社友'}</span>`;
+                const tagId = `<span class="text-[10px] px-1.5 py-0.5 rounded font-bold ${p.identity === '寶尊眷' ? 'bg-purple-100 text-purple-700' : (p.identity === '子女' ? 'bg-amber-100 text-amber-800' : (p.identity === '來賓' ? 'bg-rose-100 text-rose-700' : 'bg-slate-100 text-slate-600'))}">${p.identity || '社友'}</span>`;
 
                 const hasScore = (p.score !== undefined && p.score !== null && p.score !== '');
                 const autoDetected = p.autoDetected === true;
@@ -3486,7 +3488,7 @@
                         : '<span class="text-slate-300">-</span>';
 
                     const identityBadge = hasName 
-                        ? `<span class="px-2 py-0.5 rounded text-xs font-bold ${player.identity === '寶尊眷' ? 'bg-purple-100 text-purple-700 border border-purple-200' : (player.identity === '子女' ? 'bg-amber-100 text-amber-800 border border-amber-200' : 'bg-slate-100 text-slate-600 border border-slate-200')}">${player.identity || '社友'}</span>`
+                        ? `<span class="px-2 py-0.5 rounded text-xs font-bold ${player.identity === '寶尊眷' ? 'bg-purple-100 text-purple-700 border border-purple-200' : (player.identity === '子女' ? 'bg-amber-100 text-amber-800 border border-amber-200' : (player.identity === '來賓' ? 'bg-rose-100 text-rose-700 border border-rose-200' : 'bg-slate-100 text-slate-600 border border-slate-200'))}">${player.identity || '社友'}</span>`
                         : '<span class="text-slate-300">-</span>';
 
                     const genderBadge = hasName
@@ -3734,7 +3736,9 @@
             for (let i = 1; i <= TOTAL_LANES; i++) {
                 const players = lanesData[i] || [];
                 players.forEach(p => {
-                    const hasName = (p.name && p.name.trim() !== '') || (p.nickname && p.nickname.trim() !== '');
+                    const isGuest = (p.identity || '社友') === '來賓';
+                    // 來賓不列入成績：排行榜、團體積分、特別獎與匯出排名一律略過（球道看板仍正常顯示並計分）
+                    const hasName = !isGuest && ((p.name && p.name.trim() !== '') || (p.nickname && p.nickname.trim() !== ''));
                     const s1 = p.g1 !== '' && p.g1 !== null ? parseInt(p.g1, 10) : null;
                     const s2 = p.g2 !== '' && p.g2 !== null ? parseInt(p.g2, 10) : null;
                     const s3 = p.g3 !== '' && p.g3 !== null ? parseInt(p.g3, 10) : null;
@@ -3753,6 +3757,7 @@
                         title: p.title || '',
                         nickname: p.nickname || '',
                         identity: p.identity || '社友',
+                        isGuest,
                         hasName,
                         gender: p.gender || '男',
                         club: p.club || '',
@@ -3828,7 +3833,7 @@
                                                     <span class="px-2 py-0.5 rounded text-xs font-bold ${p.gender === '女' ? 'bg-pink-100 text-pink-700' : 'bg-blue-100 text-blue-700'}">${p.gender}</span>
                                                 </td>
                                                 <td class="p-3 text-center">
-                                                    <span class="px-2 py-0.5 rounded text-xs font-bold ${p.identity === '寶尊眷' ? 'bg-purple-100 text-purple-700' : (p.identity === '子女' ? 'bg-amber-100 text-amber-800' : 'bg-slate-100 text-slate-600')}">${p.identity || '社友'}</span>
+                                                    <span class="px-2 py-0.5 rounded text-xs font-bold ${p.identity === '寶尊眷' ? 'bg-purple-100 text-purple-700' : (p.identity === '子女' ? 'bg-amber-100 text-amber-800' : (p.identity === '來賓' ? 'bg-rose-100 text-rose-700' : 'bg-slate-100 text-slate-600'))}">${p.identity || '社友'}</span>
                                                 </td>
                                                 <td class="p-3 text-center font-bold text-slate-600 text-xs">${p.club || '<span class="text-slate-400">-</span>'}</td>
                                                 <td class="p-3 text-center font-bold text-slate-700">第 ${p.lane} 道 (P${p.id})</td>
