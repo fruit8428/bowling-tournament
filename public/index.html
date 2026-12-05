@@ -3718,6 +3718,77 @@
             }
 
             tbody.innerHTML = html;
+            setupDashboardStickyHeader();
+        }
+
+        // ==========================================
+        // 看板表格標題列「捲動時固定在畫面最上方」
+        // 原本 thead 的 sticky 無效：表格外層是可左右滑動的容器，sticky 只會相對那個容器，
+        // 手機整頁往上捲時標題列就跟著消失。這裡改用「複製一份標題列釘在畫面頂端」的做法：
+        // 真正的標題列捲出畫面上緣時顯示複製品，並跟著左右滑動與欄寬同步。
+        // ==========================================
+        let _stickyHeadBound = false;
+        function setupDashboardStickyHeader() {
+            const thead = document.getElementById('dashboard-thead');
+            const wrapper = document.getElementById('dashboard-table-wrapper');
+            const table = thead ? thead.closest('table') : null;
+            if (!thead || !wrapper || !table) return;
+
+            let clone = document.getElementById('dashboard-sticky-head');
+            if (!clone) {
+                clone = document.createElement('div');
+                clone.id = 'dashboard-sticky-head';
+                clone.className = 'no-print';
+                clone.style.cssText = 'position:fixed;top:0;left:0;display:none;overflow:hidden;z-index:40;pointer-events:none;box-shadow:0 2px 6px rgba(0,0,0,.12);background:#f1f5f9;';
+                document.body.appendChild(clone);
+            }
+            // 複製表頭：外層 table 沿用原本 class，欄寬之後用真正的 th 寬度逐一指定
+            clone.innerHTML = `<table class="${table.className}" style="table-layout:fixed;margin:0;"><thead class="${thead.className.replace(/\bsticky\b|\btop-0\b|\bz-10\b/g, '')}">${thead.innerHTML}</thead></table>`;
+
+            if (!_stickyHeadBound) {
+                _stickyHeadBound = true;
+                const onScroll = () => updateDashboardStickyHeader();
+                window.addEventListener('scroll', onScroll, { passive: true });
+                window.addEventListener('resize', onScroll);
+                document.addEventListener('scroll', onScroll, { passive: true, capture: true });   // 內層容器的捲動也會觸發
+            }
+            updateDashboardStickyHeader(true);
+        }
+
+        function updateDashboardStickyHeader(syncWidths = false) {
+            const clone = document.getElementById('dashboard-sticky-head');
+            const thead = document.getElementById('dashboard-thead');
+            const wrapper = document.getElementById('dashboard-table-wrapper');
+            if (!clone || !thead || !wrapper || currentView !== 'dashboard' || !document.body.contains(thead)) {
+                if (clone) clone.style.display = 'none';
+                return;
+            }
+            const table = thead.closest('table');
+            const theadRect = thead.getBoundingClientRect();
+            const tableRect = table.getBoundingClientRect();
+            const wrapRect = wrapper.getBoundingClientRect();
+            // 可視區上緣：若表格外層容器本身有上邊界在畫面內（電腦版），就釘在容器上緣；否則釘在畫面頂端
+            const container = document.getElementById('dashboard-scroll-container');
+            const topLimit = Math.max(0, container ? container.getBoundingClientRect().top : 0);
+            const shouldShow = theadRect.top < topLimit && (tableRect.bottom - theadRect.height) > topLimit;
+            if (!shouldShow) { clone.style.display = 'none'; return; }
+
+            const cloneTable = clone.querySelector('table');
+            const srcThs = thead.querySelectorAll('th');
+            const dstThs = clone.querySelectorAll('th');
+            if (syncWidths || clone.dataset.w !== String(table.offsetWidth) || dstThs.length !== srcThs.length) {
+                clone.dataset.w = String(table.offsetWidth);
+                cloneTable.style.width = table.offsetWidth + 'px';
+                srcThs.forEach((th, i) => { if (dstThs[i]) { dstThs[i].style.width = th.getBoundingClientRect().width + 'px'; dstThs[i].style.minWidth = dstThs[i].style.width; dstThs[i].style.maxWidth = dstThs[i].style.width; } });
+            }
+            const left = Math.max(0, wrapRect.left);
+            const width = Math.min(wrapRect.right, window.innerWidth) - left;
+            clone.style.top = topLimit + 'px';
+            clone.style.left = left + 'px';
+            clone.style.width = Math.max(0, width) + 'px';
+            // 跟著表格的左右滑動：表格相對於外層容器的位移
+            cloneTable.style.transform = `translateX(${tableRect.left - wrapRect.left}px)`;
+            clone.style.display = 'block';
         }
 
         // 大螢幕自動捲動模式
