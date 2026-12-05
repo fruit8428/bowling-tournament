@@ -4231,10 +4231,9 @@
             } else if (lbActiveTab === 'awards') {
                 const topTurkeys = [...allPlayers].filter(p => p.hasName && p.turkeys > 0).sort((a, b) => b.turkeys - a.turkeys);
                 const topFlowers = [...allPlayers].filter(p => p.hasName && p.flowers > 0).sort((a, b) => b.flowers - a.flowers);
-                const topHighGame = [...allPlayers].filter(p => p.hasName && p.highGame > 0).sort((a, b) => b.highGame - a.highGame);
 
                 html = `
-                    <div class="grid grid-cols-1 md:grid-cols-3 gap-6">
+                    <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
                         
                         <!-- 火雞王獎 -->
                         <div class="bg-white border border-amber-200 p-6 rounded-3xl shadow-md space-y-4">
@@ -4283,31 +4282,6 @@
                                         <span class="font-black text-xl text-pink-700">${p.flowers} 朵</span>
                                     </div>
                                 `).join('') || '<div class="text-center py-6 text-slate-400 font-bold">尚無霸王花紀錄</div>'}
-                            </div>
-                        </div>
-
-                        <!-- 單局最高分獎 -->
-                        <div class="bg-white border border-blue-200 p-6 rounded-3xl shadow-md space-y-4">
-                            <div class="flex items-center gap-3 border-b border-blue-100 pb-3">
-                                <span class="text-3xl p-2 bg-blue-50 rounded-2xl border border-blue-200">🎯</span>
-                                <div>
-                                    <h3 class="text-xl font-black text-blue-800">單局最高分 (High Game)</h3>
-                                    <p class="text-xs text-blue-600 font-medium">全場個人單局巔峰得分</p>
-                                </div>
-                            </div>
-                            <div class="space-y-2.5">
-                                ${topHighGame.slice(0, 5).map((p, idx) => `
-                                    <div class="flex items-center justify-between p-3 bg-blue-50/60 rounded-2xl border border-blue-200">
-                                        <div class="flex items-center gap-2.5">
-                                            <span class="font-black text-blue-700">#${idx + 1}</span>
-                                            <div>
-                                                <div class="font-black text-slate-900 text-sm">${p.name}</div>
-                                                <div class="text-xs text-slate-500">第 ${p.lane} 道 • ${p.club || '無所屬'}</div>
-                                            </div>
-                                        </div>
-                                        <span class="font-black text-2xl text-blue-700">${p.highGame} 分</span>
-                                    </div>
-                                `).join('') || '<div class="text-center py-6 text-slate-400 font-bold">尚無單局成績</div>'}
                             </div>
                         </div>
 
