@@ -11,6 +11,13 @@ const { send, requirePost, getBody, requireRole, logAction, fetchLane, cleanScor
 // 依序嘗試的模型（第一個失敗就換下一個）。2026-12 起 Google 已下架 2.x 系列，錯誤訊息指引改用 3.x
 const MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite'];
 
+/** 給 AI 的等待上限：超過就放棄，避免卡到 Vercel 60 秒上限 */
+function withTimeout(promise, ms, label) {
+    let timer;
+    const t = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} 逾時（${Math.round(ms / 1000)} 秒）`)), ms); });
+    return Promise.race([promise, t]).finally(() => clearTimeout(timer));
+}
+
 /** 靜態清單全部失敗時，向 Google 查目前帳號可用的 flash 模型（版本新的優先），避免下次下架又卡住 */
 async function discoverGeminiModels(ai) {
     try {
@@ -64,41 +71,80 @@ const RESPONSE_SCHEMA = {
 };
 
 const OPENAI_MODELS = ['gpt-4o'];
+const GEMINI_MODEL_TIMEOUT_MS = 12000;   // 單一 Gemini 模型最多等 12 秒，不回應就換下一個（之前整體卡到 35 秒才放棄）
+
+/** 呼叫單一 OpenAI 模型 */
+async function recognizeWithOpenAIModel(apiKey, model, base64, mimeType, selectedLane) {
+    const res = await fetch('https://api.openai.com/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
+        body: JSON.stringify({
+            model,
+            temperature: 0.1,
+            max_tokens: 400,
+            response_format: { type: 'json_object' },
+            messages: [{
+                role: 'user',
+                content: [
+                    { type: 'text', text: buildPrompt(selectedLane) + '\n輸出 JSON 欄位：lane, p1_score, p2_score, p3_score, p4_score, p1_turkeys..p4_turkeys, p1_flowers..p4_flowers, confidence, description。' },
+                    { type: 'image_url', image_url: { url: `data:${mimeType};base64,${base64}`, detail: 'high' } }
+                ]
+            }]
+        })
+    });
+    const json = await res.json();
+    if (!res.ok) throw new Error((json.error && json.error.message) || `HTTP ${res.status}`);
+    let text = (json.choices && json.choices[0] && json.choices[0].message && json.choices[0].message.content) || '';
+    const m = text.match(/\{[\s\S]*\}/);
+    if (m) text = m[0];
+    const data = JSON.parse(text);
+    return { model: `OpenAI ${model}`, data, raw: text };
+}
 
 async function recognizeWithOpenAI(apiKey, base64, mimeType, selectedLane) {
     let lastErr = null;
     for (const model of OPENAI_MODELS) {
         try {
-            const res = await fetch('https://api.openai.com/v1/chat/completions', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
-                body: JSON.stringify({
-                    model,
-                    temperature: 0.1,
-                    max_tokens: 400,
-                    response_format: { type: 'json_object' },
-                    messages: [{
-                        role: 'user',
-                        content: [
-                            { type: 'text', text: buildPrompt(selectedLane) + '\n輸出 JSON 欄位：lane, p1_score, p2_score, p3_score, p4_score, p1_turkeys..p4_turkeys, p1_flowers..p4_flowers, confidence, description。' },
-                            { type: 'image_url', image_url: { url: `data:${mimeType};base64,${base64}`, detail: 'high' } }
-                        ]
-                    }]
-                })
-            });
-            const json = await res.json();
-            if (!res.ok) throw new Error((json.error && json.error.message) || `HTTP ${res.status}`);
-            let text = (json.choices && json.choices[0] && json.choices[0].message && json.choices[0].message.content) || '';
-            const m = text.match(/\{[\s\S]*\}/);
-            if (m) text = m[0];
-            const data = JSON.parse(text);
-            return { model: `OpenAI ${model}`, data, raw: text };
+            const t0 = Date.now();
+            const r = await recognizeWithOpenAIModel(apiKey, model, base64, mimeType, selectedLane);
+            console.log(`[recognize] ${model} 回應 ${Date.now() - t0}ms`);
+            return r;
         } catch (e) {
             lastErr = e;
             console.warn(`[recognize] ${model} 失敗:`, e.message);
         }
     }
     throw lastErr || new Error('OpenAI 無回應');
+}
+
+/** 呼叫單一 Gemini 模型：先關閉「思考」加速，參數不被接受就不帶再試一次；單一模型最多等 GEMINI_MODEL_TIMEOUT_MS */
+async function recognizeWithGeminiModel(ai, model, base64, mimeType, selectedLane) {
+    const call = (withThinking) => ai.models.generateContent({
+        model,
+        contents: [{
+            role: 'user',
+            parts: [
+                { text: buildPrompt(selectedLane) },
+                { inlineData: { mimeType, data: base64 } }
+            ]
+        }],
+        config: Object.assign({
+            temperature: 0.1,
+            responseMimeType: 'application/json',
+            responseSchema: RESPONSE_SCHEMA
+        }, withThinking ? {} : { thinkingConfig: { thinkingBudget: 0 } })
+    });
+    let response;
+    try { response = await withTimeout(call(false), GEMINI_MODEL_TIMEOUT_MS, model); }
+    catch (e) {
+        if (/thinking|INVALID_ARGUMENT|not supported/i.test(e.message)) response = await withTimeout(call(true), GEMINI_MODEL_TIMEOUT_MS, model);
+        else throw e;
+    }
+    let text = (response.text || '').trim();
+    const m = text.match(/\{[\s\S]*\}/);
+    if (m) text = m[0];
+    const data = JSON.parse(text);
+    return { model: `Google ${model}`, data, raw: text };
 }
 
 async function recognizeWithGemini(apiKey, base64, mimeType, selectedLane) {
@@ -108,26 +154,10 @@ async function recognizeWithGemini(apiKey, base64, mimeType, selectedLane) {
     for (let i = 0; i < candidates.length; i++) {
         const model = candidates[i];
         try {
-            const response = await ai.models.generateContent({
-                model,
-                contents: [{
-                    role: 'user',
-                    parts: [
-                        { text: buildPrompt(selectedLane) },
-                        { inlineData: { mimeType, data: base64 } }
-                    ]
-                }],
-                config: {
-                    temperature: 0.1,
-                    responseMimeType: 'application/json',
-                    responseSchema: RESPONSE_SCHEMA
-                }
-            });
-            let text = (response.text || '').trim();
-            const m = text.match(/\{[\s\S]*\}/);
-            if (m) text = m[0];
-            const data = JSON.parse(text);
-            return { model: `Google ${model}`, data, raw: text };
+            const t0 = Date.now();
+            const r = await recognizeWithGeminiModel(ai, model, base64, mimeType, selectedLane);
+            console.log(`[recognize] ${model} 回應 ${Date.now() - t0}ms`);
+            return r;
         } catch (e) {
             lastErr = e;
             console.warn(`[recognize] ${model} 失敗:`, e.message);
@@ -154,13 +184,6 @@ function suggestGame(players) {
     return { game: 3, full: true, reason: '此球道三局都已有成績，將覆蓋第 3 局，請務必確認' };
 }
 
-/** 給 AI 的等待上限：超過就放棄，避免卡到 Vercel 60 秒上限 */
-function withTimeout(promise, ms, label) {
-    let timer;
-    const t = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} 逾時（${Math.round(ms / 1000)} 秒）`)), ms); });
-    return Promise.race([promise, t]).finally(() => clearTimeout(timer));
-}
-
 module.exports = async (req, res) => {
     if (!requirePost(req, res)) return;
     const body = getBody(req);
@@ -183,18 +206,36 @@ module.exports = async (req, res) => {
 
     if (!openaiKey && !geminiKey) return send(res, 503, { ok: false, error: '伺服器尚未設定 AI 金鑰（OPENAI_API_KEY 或 GEMINI_API_KEY），無法使用拍照辨識，請改用手動輸入。' });
 
+    // 管理者體檢模式：逐一測每個模型對這張照片的回應時間與讀數，不備份、不寫紀錄
+    if (body.mode === 'probe') {
+        if (role !== 'admin') return send(res, 403, { ok: false, error: '只有管理者可以執行引擎體檢' });
+        const results = [];
+        const tryOne = async (label, fn) => {
+            const t0 = Date.now();
+            try { const r = await withTimeout(fn(), 25000, label); results.push({ model: label, ok: true, ms: Date.now() - t0, lane: r.data.lane, scores: [r.data.p1_score, r.data.p2_score, r.data.p3_score, r.data.p4_score] }); }
+            catch (e) { results.push({ model: label, ok: false, ms: Date.now() - t0, error: String(e.message).slice(0, 200) }); }
+        };
+        if (openaiKey) for (const m of OPENAI_MODELS) await tryOne(`OpenAI ${m}`, () => recognizeWithOpenAIModel(openaiKey, m, base64, mimeType, selectedLane));
+        if (geminiKey) {
+            const ai = new GoogleGenAI({ apiKey: geminiKey });
+            const list = [...MODELS, ...(await discoverGeminiModels(ai))];
+            for (const m of list) await tryOne(`Google ${m}`, () => recognizeWithGeminiModel(ai, m, base64, mimeType, selectedLane));
+        }
+        return send(res, 200, { ok: true, probe: results, enginePref: await getSettingValue('ocr_engine', 'openai') });
+    }
+
     // 引擎順序由後台設定 ocr_engine 決定（預設 gemini 較快），另一個當備援
-    const enginePref = await getSettingValue('ocr_engine', 'gemini');
+    const enginePref = await getSettingValue('ocr_engine', 'openai');   // 2026-12-05 實測：GPT-4o 約 4.5 秒穩定，Gemini 3.x 常超過 12 秒
     const engines = [];
     const useGemini = () => recognizeWithGemini(geminiKey, base64, mimeType, selectedLane);
     const useOpenAI = () => recognizeWithOpenAI(openaiKey, base64, mimeType, selectedLane);
-    if (enginePref === 'openai') { if (openaiKey) engines.push(useOpenAI); if (geminiKey) engines.push(useGemini); }
-    else { if (geminiKey) engines.push(useGemini); if (openaiKey) engines.push(useOpenAI); }
+    if (enginePref === 'gemini') { if (geminiKey) engines.push(useGemini); if (openaiKey) engines.push(useOpenAI); }
+    else { if (openaiKey) engines.push(useOpenAI); if (geminiKey) engines.push(useGemini); }
 
     const runAI = async () => {
         let lastErr = null;
         for (const run of engines) {
-            try { return await withTimeout(run(), 35000, 'AI 辨識'); } catch (e) { lastErr = e; console.warn('[recognize] 引擎失敗:', e.message); }
+            try { return await withTimeout(run(), 45000, 'AI 辨識'); } catch (e) { lastErr = e; console.warn('[recognize] 引擎失敗:', e.message); }
         }
         throw lastErr || new Error('AI 無回應');
     };

@@ -519,7 +519,7 @@
         let PLAYERS_PER_LANE = 4;
         let FEMALE_BONUS = 12;              // 女子「每局」加分（比賽辦法：不分年齡，每局加 12 分）
         let OCR_ENABLED = true;             // 拍照辨識登錄：預設開啟，由管理後台開關（設定鍵 ocr_enabled，'0' 關閉）
-        let OCR_ENGINE = 'gemini';          // 拍照辨識引擎順序：gemini（較快）或 openai（GPT-4o），另一個自動備援
+        let OCR_ENGINE = 'openai';          // 拍照辨識引擎順序：openai（GPT-4o，預設）或 gemini，另一個自動備援
         let EVENT_NAME = '保齡球聯誼賽';
         let currentOcrFile = null;
 
@@ -683,7 +683,7 @@
                 if (!isNaN(n) && n >= 1 && n <= 60) TOTAL_LANES = n;
             }
             if (settings.ocr_enabled !== undefined) OCR_ENABLED = String(settings.ocr_enabled) !== '0';
-            if (settings.ocr_engine !== undefined) OCR_ENGINE = String(settings.ocr_engine) === 'openai' ? 'openai' : 'gemini';
+            if (settings.ocr_engine !== undefined) OCR_ENGINE = String(settings.ocr_engine) === 'gemini' ? 'gemini' : 'openai';
             document.title = `${EVENT_NAME} — 即時計分看板`;
         }
 
@@ -4395,10 +4395,10 @@
                                     <label class="block text-xs font-black text-slate-700 mb-1.5 flex items-center gap-1">⚡ 拍照辨識引擎（先用哪一個，另一個失敗時自動備援）</label>
                                     <div class="flex flex-col sm:flex-row sm:items-center gap-2">
                                         <select id="setting-ocr-engine" class="bg-slate-50 border-2 border-slate-300 rounded-xl p-2.5 text-sm font-black outline-none">
-                                            <option value="gemini" ${OCR_ENGINE !== 'openai' ? 'selected' : ''}>✨ Google Gemini 2.5 Flash（預設，速度快）</option>
-                                            <option value="openai" ${OCR_ENGINE === 'openai' ? 'selected' : ''}>🧠 OpenAI GPT-4o（較慢，2026-12-05 比賽當天使用）</option>
+                                            <option value="openai" ${OCR_ENGINE !== 'gemini' ? 'selected' : ''}>🧠 OpenAI GPT-4o（預設；實測約 4～5 秒，穩定）</option>
+                                            <option value="gemini" ${OCR_ENGINE === 'gemini' ? 'selected' : ''}>✨ Google Gemini 3.x Flash（實測較慢，單一模型最多等 12 秒後換下一個）</option>
                                         </select>
-                                        <span class="text-[11px] text-slate-400">目前：<b class="text-slate-700">${OCR_ENGINE === 'openai' ? 'OpenAI 優先' : 'Gemini 優先'}</b>。改完記得按右下「儲存設定」。</span>
+                                        <span class="text-[11px] text-slate-400">目前：<b class="text-slate-700">${OCR_ENGINE === 'gemini' ? 'Gemini 優先' : 'OpenAI 優先'}</b>。改完記得按右下「儲存設定」。</span>
                                     </div>
                                 </div>
                                 <div class="col-span-1 sm:col-span-2 lg:col-span-5 pt-2 border-t border-slate-100">
