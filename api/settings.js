@@ -25,7 +25,7 @@ module.exports = async (req, res) => {
         }
         if (s.ocr_engine !== undefined) {
             // 拍照辨識引擎順序：gemini（預設，較快）或 openai（GPT-4o）；另一個當備援
-            updates.push({ key: 'ocr_engine', value: String(s.ocr_engine) === 'gemini' ? 'gemini' : 'openai' });
+            updates.push({ key: 'ocr_engine', value: String(s.ocr_engine) === 'openai' ? 'openai' : 'gemini' });
         }
         if (s.ocr_enabled !== undefined) {
             // 拍照辨識開關：'1' 開啟、其他一律關閉

@@ -1,15 +1,16 @@
 /**
  * POST /api/recognize  { pin, lane, game, image: "data:image/jpeg;base64,..." }
  * 用 AI 視覺模型讀取計分板照片：球道號碼、4 位選手第 10 格最終總分、火雞與霸王花。
- * 引擎順序由後台設定 ocr_engine 決定：gemini（預設，較快）或 openai（GPT-4o）；另一個當備援。
+ * 引擎順序由後台設定 ocr_engine 決定：gemini（預設，Gemini 3.5 Flash 約 1～3 秒）或 openai（GPT-4o 約 4 秒）；另一個當備援。
  * lane / game 可為 0（未選）：球道由 AI 從照片判讀、局數依該球道已登錄成績推斷。
  * 所有金鑰只放在伺服器環境變數，前端完全接觸不到。管理計分員與助理計分員皆可使用。
  */
 const { GoogleGenAI, Type } = require('@google/genai');
 const { send, requirePost, getBody, requireRole, logAction, fetchLane, cleanScore, backupPhoto, getSettingValue } = require('./_lib');
 
-// 依序嘗試的模型（第一個失敗就換下一個）。2026-12 起 Google 已下架 2.x 系列，錯誤訊息指引改用 3.x
-const MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite'];
+// 依序嘗試的模型（第一個失敗就換下一個）。2026-12-05 正式站體檢：3.5-flash 1.4 秒且讀數正確、
+// 3.5-flash-lite 2.9 秒、3.1-flash-lite 1.3 秒；3.8 / 3.7 / 3.6-flash 皆 12 秒無回應，2.x 系列已下架
+const MODELS = ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
 
 /** 給 AI 的等待上限：超過就放棄，避免卡到 Vercel 60 秒上限 */
 function withTimeout(promise, ms, label) {
@@ -221,11 +222,11 @@ module.exports = async (req, res) => {
             const list = [...MODELS, ...(await discoverGeminiModels(ai))];
             for (const m of list) await tryOne(`Google ${m}`, () => recognizeWithGeminiModel(ai, m, base64, mimeType, selectedLane));
         }
-        return send(res, 200, { ok: true, probe: results, enginePref: await getSettingValue('ocr_engine', 'openai') });
+        return send(res, 200, { ok: true, probe: results, enginePref: await getSettingValue('ocr_engine', 'gemini') });
     }
 
     // 引擎順序由後台設定 ocr_engine 決定（預設 gemini 較快），另一個當備援
-    const enginePref = await getSettingValue('ocr_engine', 'openai');   // 2026-12-05 實測：GPT-4o 約 4.5 秒穩定，Gemini 3.x 常超過 12 秒
+    const enginePref = await getSettingValue('ocr_engine', 'gemini');   // 2026-12-05 體檢：Gemini 3.5 Flash 約 1.4 秒且讀數較準，GPT-4o 約 4 秒
     const engines = [];
     const useGemini = () => recognizeWithGemini(geminiKey, base64, mimeType, selectedLane);
     const useOpenAI = () => recognizeWithOpenAI(openaiKey, base64, mimeType, selectedLane);
