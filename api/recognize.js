@@ -8,8 +8,26 @@
 const { GoogleGenAI, Type } = require('@google/genai');
 const { send, requirePost, getBody, requireRole, logAction, fetchLane, cleanScore, backupPhoto, getSettingValue } = require('./_lib');
 
-// 依序嘗試的模型（第一個失敗就換下一個）
-const MODELS = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'];
+// 依序嘗試的模型（第一個失敗就換下一個）。2026-12 起 Google 已下架 2.x 系列，錯誤訊息指引改用 3.x
+const MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite'];
+
+/** 靜態清單全部失敗時，向 Google 查目前帳號可用的 flash 模型（版本新的優先），避免下次下架又卡住 */
+async function discoverGeminiModels(ai) {
+    try {
+        const names = [];
+        const pager = await ai.models.list({ config: { pageSize: 100 } });
+        for await (const m of pager) {
+            const name = String(m.name || '').replace(/^models\//, '');
+            const actions = m.supportedActions || m.supportedGenerationMethods || [];
+            if (/^gemini-[\d.]+-flash(-lite)?$/.test(name) && (!actions.length || actions.includes('generateContent'))) names.push(name);
+        }
+        const ver = n => parseFloat((n.match(/gemini-([\d.]+)/) || [0, 0])[1]) + (/-lite$/.test(n) ? -0.01 : 0);
+        return names.filter(n => !MODELS.includes(n)).sort((a, b) => ver(b) - ver(a)).slice(0, 3);
+    } catch (e) {
+        console.warn('[recognize] 查詢 Gemini 模型清單失敗:', e.message);
+        return [];
+    }
+}
 
 function buildPrompt(selectedLane) {
     return `你是保齡球賽事的計分板影像辨識專家。這張照片拍的是保齡球館某一球道的電視計分螢幕，上方或旁邊可能有紅色的球道號碼牌。
@@ -86,7 +104,9 @@ async function recognizeWithOpenAI(apiKey, base64, mimeType, selectedLane) {
 async function recognizeWithGemini(apiKey, base64, mimeType, selectedLane) {
     const ai = new GoogleGenAI({ apiKey });
     let lastErr = null;
-    for (const model of MODELS) {
+    let candidates = [...MODELS];
+    for (let i = 0; i < candidates.length; i++) {
+        const model = candidates[i];
         try {
             const response = await ai.models.generateContent({
                 model,
@@ -111,6 +131,11 @@ async function recognizeWithGemini(apiKey, base64, mimeType, selectedLane) {
         } catch (e) {
             lastErr = e;
             console.warn(`[recognize] ${model} 失敗:`, e.message);
+            // 靜態清單用完仍失敗且是「模型不存在」→ 動態查一次可用模型再試
+            if (i === candidates.length - 1 && candidates.length === MODELS.length && /not found|no longer available|NOT_FOUND|404/i.test(e.message)) {
+                const extra = await discoverGeminiModels(ai);
+                if (extra.length) { console.warn('[recognize] 改試動態查到的模型:', extra.join(', ')); candidates = candidates.concat(extra); }
+            }
         }
     }
     throw lastErr || new Error('所有 Gemini 模型皆無回應');
