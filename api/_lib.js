@@ -178,9 +178,12 @@ function rowToPlayer(row) {
 const PHOTO_BUCKET = process.env.PHOTO_BUCKET || 'bowling-photos';
 
 function photoKey(lane, game) {
+    // 球道或局數尚未確定（拍照時未選、AI 也沒讀到）時先放 unsorted/，儲存成績時會搬到正確位置
+    if (!(lane >= 1) || !(game >= 1)) return `unsorted/${taipeiStamp()}.JPG`;
     return `lane-${String(lane).padStart(2, '0')}/game-${game}.JPG`;
 }
 function photoLabel(lane, game) {
+    if (!(lane >= 1) || !(game >= 1)) return '待分類照片.JPG';
     return `第${lane}球道第${game}局.JPG`;
 }
 /** 從儲存鍵解析出球道與局數；不符合格式回 null */
@@ -214,11 +217,15 @@ async function backupPhoto({ lane, game, buffer, mimeType = 'image/jpeg' }) {
     const sb = getSupabase();
     await ensurePhotoBucket(sb);
     const latest = photoKey(lane, game);
+    const known = lane >= 1 && game >= 1;
     const hist = `history/lane-${String(lane).padStart(2, '0')}-game-${game}_${taipeiStamp()}.JPG`;
-    const r1 = await sb.storage.from(PHOTO_BUCKET).upload(latest, buffer, { contentType: mimeType, upsert: true });
+    // 最新版與歷史留存同時上傳，縮短等待時間
+    const [r1, r2] = await Promise.all([
+        sb.storage.from(PHOTO_BUCKET).upload(latest, buffer, { contentType: mimeType, upsert: true }),
+        known ? sb.storage.from(PHOTO_BUCKET).upload(hist, buffer, { contentType: mimeType, upsert: false }) : Promise.resolve({ error: { message: 'skip' } })
+    ]);
     if (r1.error) throw new Error('照片備份失敗: ' + r1.error.message);
-    const r2 = await sb.storage.from(PHOTO_BUCKET).upload(hist, buffer, { contentType: mimeType, upsert: false });
-    if (r2.error) console.warn('[photo] 歷史留存寫入失敗:', r2.error.message);
+    if (r2.error && known) console.warn('[photo] 歷史留存寫入失敗:', r2.error.message);
     return { path: latest, label: photoLabel(lane, game), historyPath: r2.error ? null : hist };
 }
 
@@ -269,7 +276,17 @@ async function relocatePhoto(fromPath, lane, game) {
     return Object.assign(r, { moved: true, from: fromPath });
 }
 
+/** 讀取 bowling_settings 的單一設定值（讀不到回預設值，不拋錯） */
+async function getSettingValue(key, fallback = '') {
+    try {
+        const sb = getSupabase();
+        const { data } = await sb.from('bowling_settings').select('value').eq('key', key).maybeSingle();
+        return data && data.value !== null && data.value !== undefined ? String(data.value) : fallback;
+    } catch (e) { return fallback; }
+}
+
 module.exports = {
+    getSettingValue,
     getSupabase, send, requirePost, getBody, resolveRole, requireRole, logAction,
     cleanScore, cleanCount, cleanText, cleanGender, cleanIdentity, toPlayerRow, fetchLane, rowToPlayer,
     PHOTO_BUCKET, photoKey, photoLabel, parsePhotoKey, backupPhoto, relocatePhoto, deleteAllPhotos

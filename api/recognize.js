@@ -1,12 +1,12 @@
 /**
  * POST /api/recognize  { pin, lane, game, image: "data:image/jpeg;base64,..." }
  * 用 AI 視覺模型讀取計分板照片：球道號碼、4 位選手第 10 格最終總分、火雞與霸王花。
- * 引擎順序：有設 OPENAI_API_KEY / OPENAI_KEY → 先用 OpenAI GPT-4o（舊版正式環境即用此）；
- *           失敗或沒設 → 用 Google Gemini（GEMINI_API_KEY / GEMINI_KEY）。
+ * 引擎順序由後台設定 ocr_engine 決定：gemini（預設，較快）或 openai（GPT-4o）；另一個當備援。
+ * lane / game 可為 0（未選）：球道由 AI 從照片判讀、局數依該球道已登錄成績推斷。
  * 所有金鑰只放在伺服器環境變數，前端完全接觸不到。管理計分員與助理計分員皆可使用。
  */
 const { GoogleGenAI, Type } = require('@google/genai');
-const { send, requirePost, getBody, requireRole, logAction, fetchLane, cleanScore, backupPhoto } = require('./_lib');
+const { send, requirePost, getBody, requireRole, logAction, fetchLane, cleanScore, backupPhoto, getSettingValue } = require('./_lib');
 
 // 依序嘗試的模型（第一個失敗就換下一個）
 const MODELS = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'];
@@ -15,7 +15,7 @@ function buildPrompt(selectedLane) {
     return `你是保齡球賽事的計分板影像辨識專家。這張照片拍的是保齡球館某一球道的電視計分螢幕，上方或旁邊可能有紅色的球道號碼牌。
 
 請讀出以下資訊：
-1. lane：球道號碼。優先看螢幕上方懸掛或牆上的紅色大字球道號碼牌；若看不到或不確定，填 ${selectedLane}。
+1. lane：球道號碼（非常重要）。請仔細找螢幕上方懸掛或牆上的大字球道號碼牌，也可能出現在螢幕角落的「LANE 12」或「12」字樣；${selectedLane ? `若真的看不到或不確定，填 ${selectedLane}` : '若真的看不到或不確定，填 null，不要亂猜'}。
 2. 四位選手的「最終累積總分」p1_score ~ p4_score：
    - 螢幕由上到下有 4 列，分別是第 1~4 位選手。
    - 每一列最右邊是第 10 格，第 10 格「下方」的大字數字才是該局最終總分（0~300）。
@@ -45,7 +45,7 @@ const RESPONSE_SCHEMA = {
     required: ['p1_score', 'p2_score', 'p3_score', 'p4_score']
 };
 
-const OPENAI_MODELS = ['gpt-4o', 'gpt-4o-mini'];
+const OPENAI_MODELS = ['gpt-4o'];
 
 async function recognizeWithOpenAI(apiKey, base64, mimeType, selectedLane) {
     let lastErr = null;
@@ -116,17 +116,39 @@ async function recognizeWithGemini(apiKey, base64, mimeType, selectedLane) {
     throw lastErr || new Error('所有 Gemini 模型皆無回應');
 }
 
+/** 依照球道目前已登錄的分數，推斷這張照片應該是第幾局：第一個「多數有名字的選手都還沒有分數」的局 */
+function suggestGame(players) {
+    const named = (players || []).filter(p => (p.name && String(p.name).trim()) || (p.nickname && String(p.nickname).trim()));
+    if (!named.length) return { game: 1, full: false, reason: '此球道尚未登記選手，預設第 1 局' };
+    for (const g of [1, 2, 3]) {
+        const empty = named.filter(p => p[`g${g}`] === '' || p[`g${g}`] === null || p[`g${g}`] === undefined).length;
+        if (empty * 2 >= named.length) {
+            return { game: g, full: false, reason: g === 1 ? '此球道尚無任何成績，判定為第 1 局' : `此球道前 ${g - 1} 局已有成績，判定為第 ${g} 局` };
+        }
+    }
+    return { game: 3, full: true, reason: '此球道三局都已有成績，將覆蓋第 3 局，請務必確認' };
+}
+
+/** 給 AI 的等待上限：超過就放棄，避免卡到 Vercel 60 秒上限 */
+function withTimeout(promise, ms, label) {
+    let timer;
+    const t = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} 逾時（${Math.round(ms / 1000)} 秒）`)), ms); });
+    return Promise.race([promise, t]).finally(() => clearTimeout(timer));
+}
+
 module.exports = async (req, res) => {
     if (!requirePost(req, res)) return;
     const body = getBody(req);
     const role = await requireRole(req, res, body, ['admin', 'assistant']);
     if (!role) return;
+    const startedAt = Date.now();
 
     const openaiKey = process.env.OPENAI_API_KEY || process.env.OPENAI_KEY;
     const geminiKey = process.env.GEMINI_API_KEY || process.env.GEMINI_KEY;
 
-    const selectedLane = parseInt(body.lane, 10) || 1;
-    const selectedGame = parseInt(body.game, 10) || 1;
+    // 球道與局數現在都可以不選：0 代表「請 AI / 系統判斷」
+    const selectedLane = Math.max(0, parseInt(body.lane, 10) || 0);
+    const selectedGame = [1, 2, 3].includes(parseInt(body.game, 10)) ? parseInt(body.game, 10) : 0;
     const image = String(body.image || '');
     const match = image.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
     if (!match) return send(res, 400, { ok: false, error: '沒有收到照片資料，請重新拍攝' });
@@ -134,68 +156,87 @@ module.exports = async (req, res) => {
     const base64 = match[2];
     if (base64.length > 6 * 1024 * 1024) return send(res, 413, { ok: false, error: '照片太大，請重新拍攝（系統會自動壓縮，若仍過大請換較低解析度）' });
 
-    // 不論 AI 辨識成功與否，照片一律先備份成「第x球道第x局.JPG」供日後查驗
-    let backup = { saved: false, error: '' };
-    try {
-        const r = await backupPhoto({ lane: selectedLane, game: selectedGame, buffer: Buffer.from(base64, 'base64'), mimeType });
-        backup = { saved: true, path: r.path, label: r.label, historyPath: r.historyPath };
-    } catch (e) {
-        console.warn('[recognize] 照片備份失敗:', e.message);
-        backup = { saved: false, error: e.message };
-        await logAction({ lane: selectedLane, action: 'PHOTO_BACKUP_FAIL', details: `game=${selectedGame} ${e.message}`, role });
+    if (!openaiKey && !geminiKey) return send(res, 503, { ok: false, error: '伺服器尚未設定 AI 金鑰（OPENAI_API_KEY 或 GEMINI_API_KEY），無法使用拍照辨識，請改用手動輸入。' });
+
+    // 引擎順序由後台設定 ocr_engine 決定（預設 gemini 較快），另一個當備援
+    const enginePref = await getSettingValue('ocr_engine', 'gemini');
+    const engines = [];
+    const useGemini = () => recognizeWithGemini(geminiKey, base64, mimeType, selectedLane);
+    const useOpenAI = () => recognizeWithOpenAI(openaiKey, base64, mimeType, selectedLane);
+    if (enginePref === 'openai') { if (openaiKey) engines.push(useOpenAI); if (geminiKey) engines.push(useGemini); }
+    else { if (geminiKey) engines.push(useGemini); if (openaiKey) engines.push(useOpenAI); }
+
+    const runAI = async () => {
+        let lastErr = null;
+        for (const run of engines) {
+            try { return await withTimeout(run(), 35000, 'AI 辨識'); } catch (e) { lastErr = e; console.warn('[recognize] 引擎失敗:', e.message); }
+        }
+        throw lastErr || new Error('AI 無回應');
+    };
+    // 照片備份與 AI 辨識「同時」進行（之前是先備份再辨識，白白多等幾秒）
+    const runBackup = () => backupPhoto({ lane: selectedLane, game: selectedGame, buffer: Buffer.from(base64, 'base64'), mimeType });
+
+    const [aiResult, backupResult] = await Promise.allSettled([runAI(), runBackup()]);
+
+    let backup;
+    if (backupResult.status === 'fulfilled') backup = { saved: true, path: backupResult.value.path, label: backupResult.value.label, historyPath: backupResult.value.historyPath };
+    else {
+        backup = { saved: false, error: backupResult.reason && backupResult.reason.message };
+        console.warn('[recognize] 照片備份失敗:', backup.error);
+        await logAction({ lane: selectedLane || null, action: 'PHOTO_BACKUP_FAIL', details: `game=${selectedGame} ${backup.error}`, role });
     }
 
-    if (!openaiKey && !geminiKey) return send(res, 503, { ok: false, backup, error: '伺服器尚未設定 AI 金鑰（OPENAI_API_KEY 或 GEMINI_API_KEY），無法使用拍照辨識，請改用手動輸入。' });
-
-    try {
-        // 依序嘗試：OpenAI → Gemini（哪個有金鑰就試哪個；前者失敗自動換後者）
-        const engines = [];
-        if (openaiKey) engines.push(() => recognizeWithOpenAI(openaiKey, base64, mimeType, selectedLane));
-        if (geminiKey) engines.push(() => recognizeWithGemini(geminiKey, base64, mimeType, selectedLane));
-        let outcome = null, lastErr = null;
-        for (const run of engines) {
-            try { outcome = await run(); break; } catch (e) { lastErr = e; }
-        }
-        if (!outcome) throw lastErr || new Error('AI 無回應');
-        const { model, data, raw } = outcome;
-
-        let detectedLane = parseInt(data.lane, 10);
-        if (isNaN(detectedLane) || detectedLane < 1 || detectedLane > 60) detectedLane = selectedLane;
-
-        const scores = [data.p1_score, data.p2_score, data.p3_score, data.p4_score].map(s => {
-            const c = cleanScore(s);
-            return c === null ? '' : c;
-        });
-        const turkeys = [data.p1_turkeys, data.p2_turkeys, data.p3_turkeys, data.p4_turkeys].map(v => Math.max(0, parseInt(v, 10) || 0));
-        const flowers = [data.p1_flowers, data.p2_flowers, data.p3_flowers, data.p4_flowers].map(v => Math.max(0, parseInt(v, 10) || 0));
-
-        const targetLane = detectedLane;
-        let players = [];
-        try { players = await fetchLane(targetLane); } catch (e) { players = []; }
-
-        await logAction({ lane: targetLane, action: 'AI_RECOGNIZE', details: `model=${model} game=${selectedGame} scores=${scores.join(',')} photo=${backup.path || 'none'} raw=${raw}`, role });
-
-        return send(res, 200, {
-            ok: true,
-            backup,
-            engine: model,
-            detectedLane,
-            selectedLane,
-            laneMatched: detectedLane === selectedLane,
-            selectedGame,
-            scores,
-            turkeys,
-            flowers,
-            confidence: typeof data.confidence === 'number' ? data.confidence : 0.9,
-            message: data.description || 'AI 已讀取計分板',
-            players
-        });
-    } catch (e) {
+    if (aiResult.status === 'rejected') {
+        const e = aiResult.reason || new Error('AI 無回應');
         console.error('[recognize] 失敗:', e);
         const msg = /API key|PERMISSION_DENIED|API_KEY_INVALID|Incorrect API key|invalid_api_key|insufficient_quota/i.test(e.message)
             ? 'AI 金鑰無效、過期或額度用完，請通知大會管理員更新金鑰；目前請改用手動輸入。'
             : ('AI 辨識失敗：' + e.message);
-        await logAction({ lane: selectedLane, action: 'AI_RECOGNIZE_FAIL', details: e.message, role });
+        await logAction({ lane: selectedLane || null, action: 'AI_RECOGNIZE_FAIL', details: `${e.message} (${Date.now() - startedAt}ms)`, role });
         return send(res, 502, { ok: false, backup, error: msg });
     }
+
+    const { model, data, raw } = aiResult.value;
+    let detectedLane = parseInt(data.lane, 10);
+    const laneFromPhoto = !isNaN(detectedLane) && detectedLane >= 1 && detectedLane <= 60;
+    if (!laneFromPhoto) detectedLane = selectedLane;   // 可能是 0 = 仍不知道，交給前端請記分員選
+
+    const scores = [data.p1_score, data.p2_score, data.p3_score, data.p4_score].map(s => {
+        const c = cleanScore(s);
+        return c === null ? '' : c;
+    });
+    const turkeys = [data.p1_turkeys, data.p2_turkeys, data.p3_turkeys, data.p4_turkeys].map(v => Math.max(0, parseInt(v, 10) || 0));
+    const flowers = [data.p1_flowers, data.p2_flowers, data.p3_flowers, data.p4_flowers].map(v => Math.max(0, parseInt(v, 10) || 0));
+
+    let players = [];
+    if (detectedLane >= 1) { try { players = await fetchLane(detectedLane); } catch (e) { players = []; } }
+
+    // 局數：記分員有選就照選的；沒選就依該球道目前成績推斷
+    let game = selectedGame, gameAuto = false, gameReason = '依記分員選擇', gameFull = false;
+    if (!game) {
+        const sg = suggestGame(players);
+        game = sg.game; gameAuto = true; gameReason = sg.reason; gameFull = sg.full;
+    }
+
+    const elapsed = Date.now() - startedAt;
+    await logAction({ lane: detectedLane || null, action: 'AI_RECOGNIZE', details: `model=${model} game=${game}${gameAuto ? '(auto)' : ''} lane=${detectedLane}${laneFromPhoto ? '(photo)' : '(selected)'} scores=${scores.join(',')} photo=${backup.path || 'none'} ${elapsed}ms raw=${raw}`, role });
+
+    return send(res, 200, {
+        ok: true,
+        backup,
+        engine: model,
+        elapsedMs: elapsed,
+        detectedLane,                       // 0 = AI 與記分員都沒給球道
+        laneFromPhoto,
+        selectedLane,
+        laneMatched: !selectedLane || detectedLane === selectedLane,
+        selectedGame: game,
+        gameAuto, gameReason, gameFull,
+        scores,
+        turkeys,
+        flowers,
+        confidence: typeof data.confidence === 'number' ? data.confidence : 0.9,
+        message: data.description || 'AI 已讀取計分板',
+        players
+    });
 };

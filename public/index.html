@@ -519,6 +519,7 @@
         let PLAYERS_PER_LANE = 4;
         let FEMALE_BONUS = 12;              // 女子「每局」加分（比賽辦法：不分年齡，每局加 12 分）
         let OCR_ENABLED = true;             // 拍照辨識登錄：預設開啟，由管理後台開關（設定鍵 ocr_enabled，'0' 關閉）
+        let OCR_ENGINE = 'gemini';          // 拍照辨識引擎順序：gemini（較快）或 openai（GPT-4o），另一個自動備援
         let EVENT_NAME = '保齡球聯誼賽';
         let currentOcrFile = null;
 
@@ -682,6 +683,7 @@
                 if (!isNaN(n) && n >= 1 && n <= 60) TOTAL_LANES = n;
             }
             if (settings.ocr_enabled !== undefined) OCR_ENABLED = String(settings.ocr_enabled) !== '0';
+            if (settings.ocr_engine !== undefined) OCR_ENGINE = String(settings.ocr_engine) === 'openai' ? 'openai' : 'gemini';
             document.title = `${EVENT_NAME} — 即時計分看板`;
         }
 
@@ -797,17 +799,24 @@
             const payload = Object.assign({}, body);
             if (!opts.skipAuth && payload.pin === undefined && currentPin) payload.pin = currentPin;
             let res, data;
+            // opts.timeoutMs：超過時間就中止等待（拍照辨識用），避免畫面一直轉圈
+            const ctrl = opts.timeoutMs ? new AbortController() : null;
+            const timer = ctrl ? setTimeout(() => ctrl.abort(), opts.timeoutMs) : null;
             try {
                 res = await fetch(`${API_BASE}/${path}`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(payload)
+                    body: JSON.stringify(payload),
+                    signal: ctrl ? ctrl.signal : undefined
                 });
                 data = await res.json().catch(() => ({}));
             } catch (netErr) {
-                if (!opts.silent) showToast('網路連線失敗，請確認手機訊號後再試一次', 'error');
-                const e = new Error('NETWORK'); e.network = true; throw e;
+                if (timer) clearTimeout(timer);
+                const timedOut = netErr && netErr.name === 'AbortError';
+                if (!opts.silent) showToast(timedOut ? '等待伺服器回應逾時，請再試一次' : '網路連線失敗，請確認手機訊號後再試一次', 'error');
+                const e = new Error(timedOut ? '等待逾時（' + Math.round(opts.timeoutMs / 1000) + ' 秒內沒有回應）' : 'NETWORK'); e.network = !timedOut; e.timeout = timedOut; throw e;
             }
+            if (timer) clearTimeout(timer);
             if (!res.ok || data.ok === false) {
                 if (res.status === 401 && !opts.skipAuth) {
                     setAuthState(null, '');
@@ -1222,8 +1231,7 @@
             const originalFile = input.files[0];
             input.value = '';
             if (!OCR_ENABLED) { showOcrDisabledHint(); return; }
-            if (!skSelectedLane) { showToast('⚠️ 請先選擇「球道」再拍照辨識', 'error'); return; }
-            if (!skSelectedGame) { showToast('⚠️ 請先點選「局數」再拍照辨識', 'error'); return; }
+            // 球道與局數都不強制：沒選就交給 AI 讀球道牌、系統依該道已有成績推斷局數，核對視窗裡還能改
 
             if (!isScorekeeperAuthenticated) {
                 openAuthModal('🔑 請輸入計分員授權密碼：', () => handleScoreboardPhotoUpload({ files: [originalFile], value: '' }));
@@ -1246,7 +1254,8 @@
                     </div>
                     <div class="space-y-1.5">
                         <h4 class="text-lg font-black text-slate-800">AI 正在讀取計分板照片...</h4>
-                        <p class="text-xs text-slate-500 font-medium">辨識球道號碌、4 位選手總分與特別獎項，約需 5~15 秒</p>
+                        <p class="text-xs text-slate-500 font-medium">辨識球道號碼、4 位選手總分與特別獎項，約需 5~15 秒</p>
+                        <p class="text-[11px] text-slate-400" id="ocr-wait-seconds">已等待 0 秒</p>
                     </div>
                     <div class="max-w-xs mx-auto mt-2 rounded-2xl overflow-hidden shadow-md border border-slate-200 opacity-80">
                         <img src="${currentOcrPhotoUrl}" class="max-h-36 object-contain" alt="Uploaded Scoreboard" />
@@ -1255,21 +1264,24 @@
             `;
 
             try {
-                const file = await compressImageForVision(originalFile, 1600, 0.85);
+                const file = await compressImageForVision(originalFile, 1280, 0.8);   // 縮小一點上傳更快，1280px 足夠讀分數
                 currentOcrFile = file;
-                const curSelectedLane = parseInt(skSelectedLane, 10) || 1;
-                const curSelectedGame = parseInt(skSelectedGame, 10) || 1;
+                const curSelectedLane = parseInt(skSelectedLane, 10) || 0;   // 0 = 未選，交給 AI
+                const curSelectedGame = parseInt(skSelectedGame, 10) || 0;   // 0 = 未選，依已有成績推斷
                 const dataUrl = await fileToDataUrl(file);
 
+                const waitStart = Date.now();
+                const waitTimer = setInterval(() => { const el = document.getElementById('ocr-wait-seconds'); if (el) el.textContent = `已等待 ${Math.round((Date.now() - waitStart) / 1000)} 秒`; }, 1000);
                 let result = null;
                 let aiError = '';
                 try {
-                    result = await apiPost('recognize', { lane: curSelectedLane, game: curSelectedGame, image: dataUrl }, { silent: true });
+                    result = await apiPost('recognize', { lane: curSelectedLane, game: curSelectedGame, image: dataUrl }, { silent: true, timeoutMs: 55000 });
                 } catch (e) {
                     aiError = e.network ? '網路連線失敗，無法進行 AI 辨識' : (e.message || 'AI 辨識失敗');
                     // 辨識失敗但照片可能已經備份成功，把備份狀態帶進核對視窗
                     if (e.data && e.data.backup) result = { backup: e.data.backup, scores: [], turkeys: null, flowers: null, _failed: true };
                 }
+                clearInterval(waitTimer);
                 buildOcrDataAndRender(result && result._failed ? null : result, aiError, curSelectedLane, curSelectedGame, result ? result.backup : null);
             } catch (err) {
                 content.innerHTML = `
@@ -1288,10 +1300,17 @@
         /** 把 AI 結果（或失敗）組成核對視窗的資料；AI 沒讀到的欄位留空讓記分員手動填 */
         function buildOcrDataAndRender(result, aiError, selectedLane, selectedGame, backupOverride = null) {
             let detectedLane = result ? parseInt(result.detectedLane, 10) : NaN;
-            if (isNaN(detectedLane) || detectedLane < 1 || detectedLane > TOTAL_LANES) detectedLane = selectedLane;
-            const targetLane = detectedLane;
+            if (isNaN(detectedLane) || detectedLane < 1 || detectedLane > TOTAL_LANES) detectedLane = selectedLane;   // 可能仍是 0
+            const laneFromPhoto = !!(result && result.laneFromPhoto);
+            const targetLane = detectedLane || selectedLane || 0;
+            const laneUnknown = !(targetLane >= 1);
             const detectedScores = (result && Array.isArray(result.scores)) ? result.scores.slice(0, 4) : ['', '', '', ''];
             while (detectedScores.length < 4) detectedScores.push('');
+            // 局數：記分員選了就用；沒選用伺服器推斷；都沒有就依本機資料推斷
+            let game = selectedGame || (result && result.selectedGame) || 0;
+            let gameAuto = !selectedGame, gameReason = result && result.gameReason ? result.gameReason : '', gameFull = !!(result && result.gameFull);
+            if (!game) { const sg = clientSuggestGame(lanesData[targetLane] || []); game = sg.game; gameReason = sg.reason; gameFull = sg.full; }
+            selectedGame = game;
             const gameField = `g${selectedGame}`;
 
             const basePlayers = lanesData[targetLane] || [1, 2, 3, 4].map(blankPlayer);
@@ -1319,8 +1338,11 @@
                 detectedLane,
                 selectedLane,
                 targetLane,
-                laneMatched: detectedLane === selectedLane,
+                laneMatched: !selectedLane || detectedLane === selectedLane,
+                laneFromPhoto, laneUnknown,
                 selectedGame,
+                gameAuto, gameReason, gameFull,
+                saved: false,
                 scores: [...detectedScores],
                 rawDetectedScores: [...detectedScores],
                 turkeys: (result && result.turkeys) || [0, 0, 0, 0],
@@ -1336,14 +1358,38 @@
             renderOcrResultModal(currentOcrData, currentOcrPhotoUrl);
         }
 
+        /** 依球道已登錄成績推斷局數（與伺服器 suggestGame 邏輯相同）：第一個多數人還沒分數的局 */
+        function clientSuggestGame(players) {
+            const named = (players || []).filter(p => (p.name && String(p.name).trim()) || (p.nickname && String(p.nickname).trim()));
+            if (!named.length) return { game: 1, full: false, reason: '此球道尚未登記選手，預設第 1 局' };
+            for (const g of [1, 2, 3]) {
+                const empty = named.filter(p => p[`g${g}`] === '' || p[`g${g}`] === null || p[`g${g}`] === undefined).length;
+                if (empty * 2 >= named.length) return { game: g, full: false, reason: g === 1 ? '此球道尚無任何成績，判定為第 1 局' : `此球道前 ${g - 1} 局已有成績，判定為第 ${g} 局` };
+            }
+            return { game: 3, full: true, reason: '此球道三局都已有成績，將覆蓋第 3 局，請務必確認' };
+        }
+
+        /** 核對視窗裡手動改局數 */
+        function switchOcrGame(g) {
+            g = parseInt(g, 10);
+            if (!currentOcrData || ![1, 2, 3].includes(g)) return;
+            currentOcrData.selectedGame = g;
+            currentOcrData.gameAuto = false;
+            currentOcrData.gameReason = '記分員手動指定';
+            currentOcrData.gameFull = false;
+            skSelectedGame = String(g);
+            renderOcrResultModal(currentOcrData, currentOcrPhotoUrl);
+        }
+
         async function confirmAndSaveOcrScores() {
             if (!currentOcrData) return;
             if (!isScorekeeperAuthenticated) {
                 openAuthModal('🔑 請輸入計分員授權密碼：', () => confirmAndSaveOcrScores());
                 return;
             }
-            const targetLane = parseInt(currentOcrData.targetLane || currentOcrData.selectedLane || skSelectedLane, 10) || 1;
+            const targetLane = parseInt(currentOcrData.targetLane || currentOcrData.selectedLane || skSelectedLane, 10) || 0;
             const game = parseInt(currentOcrData.selectedGame || skSelectedGame, 10) || 1;
+            if (!targetLane) { showToast('⚠️ 請先在視窗上方選擇這張照片的球道，才能儲存', 'error'); return; }
 
             const playersToSave = (currentOcrData.players || []).map((p, idx) => {
                 const inputElem = document.getElementById(`ocr-score-p${idx}`);
@@ -1374,13 +1420,16 @@
                 const r = await apiPost('scores', { lane: targetLane, game, players: playersToSave, photoPath });
                 if (r.players) lanesData[targetLane] = r.players;
                 dirtyLanes.delete(targetLane);
-                skSelectedLane = '';   // 存完清掉球道與局數，下一次必須重新點選
+                currentOcrData.saved = true;
+                skSelectedLane = '';   // 存完清掉球道與局數，下一張照片重新判斷
                 skSelectedGame = '';
                 closeOcrModal();
                 renderCurrentView();
                 showToast(`✅ 第 ${targetLane} 球道第 ${game} 局成績已儲存！全場即時同步${r.photo && r.photo.path ? `，照片存為 ${r.photo.label}` : ''}`, 'success');
             } catch (e) {
                 if (btn) { btn.disabled = false; btn.innerHTML = `<span>🚀</span> 確認載入【第 ${targetLane} 球道】成績並儲存`; }
+                const errBox = document.getElementById('ocr-save-error');
+                if (errBox) { errBox.classList.remove('hidden'); errBox.textContent = `❌ 儲存失敗：${e.message || '伺服器沒有回應'}。成績還沒上傳，請再按一次「確認儲存」。`; }
             }
         }
         // ==========================================
@@ -1465,7 +1514,8 @@
                         event_name: name,
                         female_bonus_per_game: bonus,
                         total_lanes: lanes,
-                        ocr_enabled: document.getElementById('setting-ocr-enabled')?.value
+                        ocr_enabled: document.getElementById('setting-ocr-enabled')?.value,
+                        ocr_engine: document.getElementById('setting-ocr-engine')?.value
                     },
                     admin_pin: adminPin || undefined,
                     assistant_pin: assistantPin || undefined
@@ -1602,6 +1652,57 @@
             return p.gender === '女' && (p.identity || '社友') === '社友' && p.hasPlayed;
         }
 
+        /** 單局最高分：每一局分別列出男、女選手的前三高（原分，不含女子加分；同分並列、並列者一起列出） */
+        function computeGameTop3(allPlayers) {
+            const result = [];
+            for (const g of [1, 2, 3]) {
+                for (const gender of ['男', '女']) {
+                    const list = allPlayers
+                        .filter(p => p.hasName && p.gender === gender && p[`g${g}`] !== null && p[`g${g}`] !== undefined)
+                        .sort((a, b) => b[`g${g}`] - a[`g${g}`]);
+                    const picked = [];
+                    let rank = 0, prev = null;
+                    for (let i = 0; i < list.length; i++) {
+                        const sc = list[i][`g${g}`];
+                        if (sc !== prev) { rank = i + 1; prev = sc; }
+                        if (rank > 3) break;
+                        picked.push(Object.assign({ rank, score: sc }, list[i]));
+                    }
+                    result.push({ game: g, gender, players: picked, total: list.length });
+                }
+            }
+            return result;
+        }
+
+        /** 社團團體積分：報名達 3 人的社，取加分後總分最高 3 位加總；排名前 5 名得獎 */
+        const CLUB_TEAM_MIN_PLAYERS = 3, CLUB_TEAM_TOP_N = 3, CLUB_TEAM_AWARD_N = 5;
+        function computeClubTop3Rankings(allPlayers) {
+            const clubMap = {};
+            allPlayers.forEach(p => {
+                if (!p.hasName || !p.club) return;
+                if (!clubMap[p.club]) clubMap[p.club] = { club: p.club, totalPlayers: 0, activePlayers: 0, players: [], turkeys: 0, flowers: 0 };
+                const c = clubMap[p.club];
+                c.totalPlayers++;
+                if (p.hasPlayed) { c.activePlayers++; c.players.push(p); }
+                c.turkeys += p.turkeys; c.flowers += p.flowers;
+            });
+            const list = Object.values(clubMap).map(c => {
+                const sorted = [...c.players].sort((a, b) => b.total - a.total || b.scratch - a.scratch);
+                const top = sorted.slice(0, CLUB_TEAM_TOP_N);
+                return Object.assign(c, {
+                    qualified: c.totalPlayers >= CLUB_TEAM_MIN_PLAYERS,
+                    top,
+                    topTotal: top.reduce((s, p) => s + p.total, 0),
+                    topScratch: top.reduce((s, p) => s + p.scratch, 0),
+                    allTotal: c.players.reduce((s, p) => s + p.total, 0)
+                });
+            });
+            const qualified = list.filter(c => c.qualified).sort((a, b) => b.topTotal - a.topTotal || b.topScratch - a.topScratch);
+            qualified.forEach((c, i) => { c.rank = i + 1; c.awarded = i < CLUB_TEAM_AWARD_N && c.topTotal > 0; });
+            const unqualified = list.filter(c => !c.qualified).sort((a, b) => b.allTotal - a.allTotal);
+            return { qualified, unqualified };
+        }
+
         function computeDistrictRankings(allPlayers) {
             const districtMap = {};
             allPlayers.forEach(p => {
@@ -1714,23 +1815,28 @@
             });
             XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(districts.length ? districts : [{ '訊息': '尚無分區資料' }]), '分區團體排名');
 
-            // 6. 社團團體積分榜
-            const clubMap = {};
-            all.forEach(p => {
-                if (!p.hasName || !p.club) return;
-                if (!clubMap[p.club]) clubMap[p.club] = { club: p.club, totalPlayers: 0, activePlayers: 0, scratchSum: 0, totalSum: 0, turkeys: 0, flowers: 0 };
-                const c = clubMap[p.club];
-                c.totalPlayers++;
-                if (p.hasPlayed) { c.activePlayers++; c.scratchSum += p.scratch; c.totalSum += p.total; }
-                c.turkeys += p.turkeys; c.flowers += p.flowers;
-            });
-            const clubs = Object.values(clubMap).sort((a, b) => b.totalSum - a.totalSum).map((c, i) => ({
-                '團體名次': i + 1, '社團 / 隊伍名稱': c.club, '總人數': c.totalPlayers, '出賽人數': c.activePlayers,
-                '團體總分 (含女子加分)': c.totalSum, '團體原分總和': c.scratchSum,
-                '人均平均分': c.activePlayers > 0 ? (c.totalSum / c.activePlayers).toFixed(1) : '0',
-                '團隊火雞總數': c.turkeys, '團隊霸王花總數': c.flowers
-            }));
+            // 6. 社團團體積分榜（報名達 3 人的社取前 3 高加總，前 5 名得獎）
+            const clubRank = computeClubTop3Rankings(all);
+            const clubs = clubRank.qualified.map(c => ({
+                '團體名次': c.rank, '得獎': c.awarded ? '🏆 前 5 名' : '', '社團名稱': c.club, '報名人數': c.totalPlayers, '出賽人數': c.activePlayers,
+                '前 3 名加總 (含加分)': c.topTotal, '前 3 名原分加總': c.topScratch,
+                '計入選手': c.top.map(p => `${p.name || p.nickname} ${p.total}`).join('、'),
+                '全社總分 (含加分)': c.allTotal, '團隊火雞總數': c.turkeys, '團隊霸王花總數': c.flowers
+            })).concat(clubRank.unqualified.map(c => ({
+                '團體名次': '未達 3 人', '得獎': '', '社團名稱': c.club, '報名人數': c.totalPlayers, '出賽人數': c.activePlayers,
+                '前 3 名加總 (含加分)': c.topTotal, '前 3 名原分加總': c.topScratch,
+                '計入選手': c.top.map(p => `${p.name || p.nickname} ${p.total}`).join('、'),
+                '全社總分 (含加分)': c.allTotal, '團隊火雞總數': c.turkeys, '團隊霸王花總數': c.flowers
+            })));
             XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(clubs.length ? clubs : [{ '訊息': '尚無社團資料' }]), '社團團體積分榜');
+
+            // 6b. 單局最高分（每局男、女前三，原分）
+            const gameTop = [];
+            computeGameTop3(all).forEach(grp => grp.players.forEach(p => gameTop.push({
+                '局數': `第 ${grp.game} 局`, '組別': grp.gender === '女' ? '女子組' : '男子組', '名次': p.rank, '該局分數 (原分)': p.score,
+                '姓名': p.name, 'Nickname': p.nickname, '所屬社團': p.club, '球道': p.lane, '身份': p.identity
+            })));
+            XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(gameTop.length ? gameTop : [{ '訊息': '尚無單局成績' }]), '單局最高分前三');
 
             // 7. 特別獎項（火雞王、霸王花后、男女單局最高分）
             const awards = [];
@@ -2425,7 +2531,7 @@
             const curLaneNum = parseInt(skSelectedLane, 10) || 1;
             const prevLane = curLaneNum > 1 ? curLaneNum - 1 : TOTAL_LANES;
             const nextLane = curLaneNum < TOTAL_LANES ? curLaneNum + 1 : 1;
-            const photoReady = OCR_ENABLED && laneChosen && !!skSelectedGame;   // 球道與局數都選了才能拍照
+            const photoReady = OCR_ENABLED;   // 拍照不再要求先選球道與局數（AI 讀球道牌、系統推斷局數，核對時可改）
 
             return `
                 <div class="max-w-lg mx-auto bg-slate-100 min-h-screen pb-32 shadow-xl relative flex flex-col">
@@ -2458,7 +2564,7 @@
                             <div>
                                 <div class="flex items-center justify-between mb-2">
                                     <label class="text-xs font-black uppercase text-slate-500 tracking-wider flex items-center gap-1">
-                                        <span>📍</span> 步驟 1：選擇球道 (1 ~ ${TOTAL_LANES}) ${laneChosen ? `<span class="normal-case text-blue-700">— 第 ${skSelectedLane} 道</span>` : '<span class="normal-case text-rose-600 animate-pulse">— 請先選擇</span>'}
+                                        <span>📍</span> 步驟 1：選擇球道 (1 ~ ${TOTAL_LANES}) ${laneChosen ? `<span class="normal-case text-blue-700">— 第 ${skSelectedLane} 道</span>` : '<span class="normal-case text-slate-400">— 手動輸入時必選；拍照辨識可略過</span>'}
                                     </label>
                                     ${laneChosen ? `
                                     <div class="flex items-center gap-1.5">
@@ -2473,13 +2579,13 @@
                                 <select onchange="changeSkLane(this.value)" class="w-full p-3.5 border-2 rounded-2xl outline-none text-xl font-black cursor-pointer transition-colors shadow-inner ${laneChosen ? 'border-blue-300 focus:border-blue-600 text-slate-900 bg-blue-50/50' : 'border-rose-400 ring-2 ring-rose-200 text-rose-700 bg-rose-50'}">
                                     ${laneOptions}
                                 </select>
-                                ${laneChosen ? '' : '<p class="text-[11px] text-rose-600 font-bold mt-2">⚠️ 尚未選擇球道：請先選好球道，才能選局數、拍照或輸入分數（每次儲存後都要重新選）。</p>'}
+                                ${laneChosen ? '' : '<p class="text-[11px] text-rose-600 font-bold mt-2">ℹ️ 要「手動輸入分數」才需要先選球道與局數；拍照辨識可直接拍，AI 會自動判斷。</p>'}
                             </div>
 
                             <!-- 局數切換 -->
                             <div>
                                 <label class="text-xs font-black uppercase text-slate-500 tracking-wider block mb-2">
-                                    🎯 步驟 2：選擇局數 ${!laneChosen ? '<span class="normal-case text-slate-400">— 先選球道</span>' : (skSelectedGame ? `<span class="normal-case text-blue-700">— 第 ${skSelectedGame} 局</span>` : '<span class="normal-case text-rose-600 animate-pulse">— 請先點選局數</span>')}
+                                    🎯 步驟 2：選擇局數 ${!laneChosen ? '<span class="normal-case text-slate-400">— 先選球道</span>' : (skSelectedGame ? `<span class="normal-case text-blue-700">— 第 ${skSelectedGame} 局</span>` : '<span class="normal-case text-rose-600 animate-pulse">— 手動輸入前請點選局數</span>')}
                                 </label>
                                 <div class="grid grid-cols-3 gap-2 p-1.5 rounded-2xl ${!laneChosen ? 'bg-slate-100 opacity-50' : (skSelectedGame ? 'bg-slate-100' : 'bg-rose-50 ring-2 ring-rose-400')}">
                                     ${[1, 2, 3].map(game => `
@@ -2531,7 +2637,7 @@
                                     </label>
                                 </div>
                                 <div class="text-[10px] text-blue-200/80 text-center">
-                                    ${OCR_ENABLED ? (photoReady ? '💡 拍下包含「上方球道數字號碼牌」與「電視螢幕 10 局完賽分數」之照片即可自動填入 4 位選手成績' : '🔒 請先完成上方「步驟 1 選球道」與「步驟 2 選局數」，拍照按鈕才會開啟') : '⏸️ 本屆暫不使用拍照辨識，請改用下方「方式一」手動填入分數（管理者可於後台重新開啟）'}
+                                    ${OCR_ENABLED ? '💡 直接拍下「電視計分螢幕＋上方球道號碼牌」即可。AI 自動判讀球道、系統依該道已有成績判定第幾局，核對無誤再按儲存（也可先選球道局數再拍）' : '⏸️ 本屆暫不使用拍照辨識，請改用下方「方式一」手動填入分數（管理者可於後台重新開啟）'}
                                 </div>
                             </div>
 
@@ -2540,7 +2646,7 @@
                         <!-- 方式一：選手成績輸入清單 (手動輸入與即時微調) -->
                         <div class="space-y-2">
                             <div class="text-xs font-black text-slate-500 flex items-center gap-1.5 px-1">
-                                <span>✍️</span> 方式一：完成步驟 1、2 後手動填入分數
+                                <span>✍️</span> 方式一：手動填入分數（需先完成步驟 1、2）
                             </div>
                             <div id="sk-players-list" class="space-y-4">
                                 <div class="text-center text-slate-400 py-8 font-bold">載入選手中...</div>
@@ -2848,11 +2954,12 @@
             const content = document.getElementById('ocr-modal-content');
             if (!content) return;
 
-            const targetLane = parseInt(data.targetLane || data.selectedLane || skSelectedLane, 10) || 1;
+            const targetLane = parseInt(data.targetLane || data.selectedLane || skSelectedLane, 10) || 0;
+            const laneUnknown = !(targetLane >= 1);
             const selectedLane = parseInt(data.selectedLane || skSelectedLane, 10) || targetLane;
             const detectedLane = parseInt(data.detectedLane, 10) || targetLane;
             const laneMatched = (detectedLane === selectedLane);
-            const gameNum = data.selectedGame || skSelectedGame;
+            const gameNum = parseInt(data.selectedGame || skSelectedGame, 10) || 1;
 
             let playersHtml = '';
             (data.players || []).forEach((p, idx) => {
@@ -2860,7 +2967,7 @@
                 const nameDisplay = p.name ? p.name : (p.nickname ? p.nickname : `選手 P${pNum}`);
                 const tagTitle = p.title ? `<span class="bg-amber-100 text-amber-800 text-[10px] px-1.5 py-0.5 rounded font-black border border-amber-300">${p.title}</span>` : '';
                 const tagNick = p.nickname ? `<span class="text-xs font-bold text-slate-600">(${p.nickname})</span>` : '';
-                const tagId = `<span class="text-[10px] px-1.5 py-0.5 rounded font-bold ${p.identity === '寶尊眷' ? 'bg-purple-100 text-purple-700' : (p.identity === '子女' ? 'bg-amber-100 text-amber-800' : (p.identity === '來賓' ? 'bg-rose-100 text-rose-700' : 'bg-slate-100 text-slate-600'))}">${p.identity || '社友'}</span>`;
+                const tagId = `<span class="text-[10px] px-1.5 py-0.5 rounded font-bold ${p.identity === '寶尊眷' ? 'bg-purple-100 text-purple-700' : (p.identity === '子女' ? 'bg-amber-100 text-amber-800' : (p.identity === '來賓' ? 'bg-rose-100 text-rose-700' : 'bg-slate-100 text-slate-600'))}">${p.identity === '來賓' ? '來賓・不列入評分' : (p.identity || '社友')}</span>`;
 
                 const hasScore = (p.score !== undefined && p.score !== null && p.score !== '');
                 const autoDetected = p.autoDetected === true;
@@ -2945,11 +3052,12 @@
             });
 
             // 40 球道切換選單
-            const laneOptions = Array.from({length: TOTAL_LANES}, (_, i) => i + 1).map(l => {
+            const laneOptions = (laneUnknown ? '<option value="" selected disabled>— 請選擇球道 —</option>' : '') + Array.from({length: TOTAL_LANES}, (_, i) => i + 1).map(l => {
                 const isSelected = (l === targetLane);
                 const isOriginal = (l === parseInt(skSelectedLane, 10));
                 return `<option value="${l}" ${isSelected ? 'selected' : ''}>第 ${l} 球道 ${isOriginal ? '(主畫面登記)' : ''}</option>`;
             }).join('');
+            const gameButtons = [1, 2, 3].map(g => `<button type="button" onclick="switchOcrGame(${g})" class="px-3 py-1 rounded-xl text-xs font-black border-2 transition-all ${g === gameNum ? 'bg-blue-600 border-blue-600 text-white shadow' : 'bg-white border-slate-300 text-slate-600 hover:border-blue-400'}">第 ${g} 局</button>`).join('');
 
             content.innerHTML = `
                 <div class="space-y-4">
@@ -2962,56 +3070,31 @@
                         ? `<div class="px-3 py-2 rounded-xl bg-slate-100 border border-slate-200 text-slate-700 text-[11px] font-bold">📁 照片已備份到雲端：<span class="font-mono text-slate-900">${data.backup.label}</span>（儲存成績時若改了球道或局數，檔名會自動跟著改）</div>`
                         : `<div class="px-3 py-2 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-[11px] font-bold">⚠️ 照片備份失敗（${data.backup.error || '未知原因'}），分數仍可正常登錄，請通知管理員。</div>`) : ''}
                     
-                    <!-- 辨識成果與球道核對橫幅 (友善提示，絕不阻止載入) -->
-                    ${laneMatched ? `
-                        <div class="p-3.5 rounded-2xl bg-emerald-50 border-2 border-emerald-400 text-emerald-950 space-y-1.5 shadow-sm">
-                            <div class="flex items-center justify-between flex-wrap gap-2">
-                                <div class="flex items-center gap-2 font-black text-sm sm:text-base text-emerald-800">
-                                    <span class="text-xl">✅</span> 球道核對一致：第 ${targetLane} 球道
-                                </div>
-                                <div class="flex items-center gap-2">
-                                    ${data.laneCropUrl ? `
-                                        <div class="flex items-center gap-1.5 bg-white/90 px-2 py-0.5 rounded-lg border border-emerald-300 shadow-sm">
-                                            <span class="text-[10px] font-black text-slate-500">球道截圖:</span>
-                                            <img src="${data.laneCropUrl}" class="h-6 max-w-[60px] object-contain" alt="Lane Sign">
-                                        </div>
-                                    ` : ''}
-                                    ${data.engine && data.engine.includes('Gemini') 
-                                        ? `<span class="text-[10px] font-black bg-purple-700 text-white px-2.5 py-1 rounded-full shadow-sm flex items-center gap-1"><span>✨</span> Google Gemini AI</span>`
-                                        : `<span class="text-[10px] font-bold bg-emerald-200 text-emerald-900 px-2 py-0.5 rounded-full">${data.engine || '本機電腦視覺'}</span>`}
-                                </div>
-                            </div>
-                            <div class="text-xs text-emerald-700 font-medium">
-                                照片球道與登記一致 • 登錄第 <strong>${gameNum}</strong> 局 • 成績與特別獎項已自動帶入
-                            </div>
+                    <!-- 尚未儲存提醒：一直顯示到按下儲存為止 -->
+                    <div class="px-3 py-2 rounded-xl bg-rose-600 text-white text-xs font-black flex items-center gap-2 shadow">
+                        <span class="text-base">⬇️</span> 核對無誤後，請務必按最下方綠色「確認儲存」，成績才會上傳到後台看板
+                    </div>
+                    <div id="ocr-save-error" class="hidden px-3 py-2 rounded-xl bg-rose-50 border-2 border-rose-400 text-rose-900 text-xs font-bold"></div>
+
+                    <!-- AI 判讀結果橫幅：球道與局數 -->
+                    ${laneUnknown ? `
+                        <div class="p-3.5 rounded-2xl bg-rose-50 border-2 border-rose-400 text-rose-950 space-y-1.5 shadow-sm">
+                            <div class="flex items-center gap-2 font-black text-sm sm:text-base text-rose-800"><span class="text-xl">❓</span> AI 沒能從照片讀到球道號碼</div>
+                            <div class="text-xs text-rose-800 font-medium">請在下方「存檔目標球道」選擇這張照片是哪一道，選好後會自動帶出該道選手與建議局數。</div>
                         </div>
                     ` : `
-                        <div class="p-3.5 rounded-2xl bg-amber-50 border-2 border-amber-300 text-amber-950 space-y-2.5 shadow-sm">
-                            <div class="flex items-center justify-between">
-                                <div class="flex items-center gap-2 font-black text-sm sm:text-base text-amber-900">
-                                    <span class="text-xl">💡</span> 球道辨識提醒
+                        <div class="p-3.5 rounded-2xl ${data.gameFull ? 'bg-amber-50 border-2 border-amber-400 text-amber-950' : 'bg-emerald-50 border-2 border-emerald-400 text-emerald-950'} space-y-1.5 shadow-sm">
+                            <div class="flex items-center justify-between flex-wrap gap-2">
+                                <div class="flex items-center gap-2 font-black text-base sm:text-lg ${data.gameFull ? 'text-amber-900' : 'text-emerald-800'}">
+                                    <span class="text-xl">${data.gameFull ? '⚠️' : '🤖'}</span> 第 ${targetLane} 球道 ・ 第 ${gameNum} 局
                                 </div>
-                                <div class="flex items-center gap-2">
-                                    ${data.laneCropUrl ? `
-                                        <div class="flex items-center gap-1.5 bg-white/90 px-2 py-0.5 rounded-lg border border-amber-300 shadow-sm">
-                                            <span class="text-[10px] font-black text-slate-500">球道截圖:</span>
-                                            <img src="${data.laneCropUrl}" class="h-6 max-w-[60px] object-contain" alt="Lane Sign">
-                                        </div>
-                                    ` : ''}
-                                    <span class="text-xs font-bold bg-amber-200 text-amber-900 px-2 py-0.5 rounded-full">主畫面登記：第 ${selectedLane} 道</span>
-                                </div>
+                                ${data.engine && data.engine.includes('Gemini')
+                                    ? `<span class="text-[10px] font-black bg-purple-700 text-white px-2.5 py-1 rounded-full shadow-sm">✨ Google Gemini</span>`
+                                    : `<span class="text-[10px] font-bold bg-emerald-200 text-emerald-900 px-2 py-0.5 rounded-full">${data.engine || '手動輸入'}</span>`}
                             </div>
-                            <div class="text-xs text-amber-900 leading-relaxed font-medium">
-                                系統從照片識別出球道牌為【<strong>第 ${detectedLane} 道</strong>】，與您在主畫面選擇的【<strong>第 ${selectedLane} 道</strong>】不同。<br>
-                                目前已為您選定【<strong>第 ${targetLane} 道</strong>】選手。若需調整，請點擊下方按鈕或下拉選單切換，核對分數後即可隨時儲存。
-                            </div>
-                            <div class="pt-1 flex flex-wrap items-center gap-2">
-                                <button type="button" onclick="switchOcrLane(${detectedLane})" class="px-3.5 py-1.5 ${targetLane === detectedLane ? 'bg-blue-600 text-white' : 'bg-white border border-amber-400 text-amber-900'} hover:opacity-90 active:scale-95 font-black text-xs rounded-xl shadow-sm transition-all flex items-center gap-1.5">
-                                    <span>${targetLane === detectedLane ? '✓' : '🔄'}</span> ${targetLane === detectedLane ? '目前採用' : '改選'}【第 ${detectedLane} 道】選手
-                                </button>
-                                <button type="button" onclick="switchOcrLane(${selectedLane})" class="px-3.5 py-1.5 ${targetLane === selectedLane ? 'bg-blue-600 text-white' : 'bg-white border border-amber-400 text-amber-900'} hover:opacity-90 active:scale-95 font-black text-xs rounded-xl shadow-sm transition-all flex items-center gap-1.5">
-                                    <span>${targetLane === selectedLane ? '✓' : '🔄'}</span> ${targetLane === selectedLane ? '目前採用' : '改選'}【第 ${selectedLane} 道】選手
-                                </button>
+                            <div class="text-xs font-medium ${data.gameFull ? 'text-amber-900' : 'text-emerald-700'} leading-relaxed">
+                                球道：${data.laneFromPhoto ? `AI 從照片球道牌讀到<strong>第 ${detectedLane} 道</strong>` : `依記分員選擇<strong>第 ${selectedLane} 道</strong>`}${(data.laneFromPhoto && selectedLane && !laneMatched) ? `（與主畫面選的第 ${selectedLane} 道不同，目前採用照片判讀，可在下方改）` : ''}<br>
+                                局數：${data.gameAuto ? `系統推斷 — ${data.gameReason || ''}` : (data.gameReason || '依記分員選擇')}${data.gameAuto ? '，若不對請在下方切換' : ''}
                             </div>
                         </div>
                     `}
@@ -3023,9 +3106,7 @@
                             <select onchange="switchOcrLane(this.value)" class="bg-white border-2 border-blue-400 font-black text-blue-900 text-xs sm:text-sm px-3 py-1 rounded-xl outline-none shadow-sm focus:border-blue-600">
                                 ${laneOptions}
                             </select>
-                            <span class="text-xs font-bold text-slate-500 bg-white px-2 py-1 rounded-lg border border-slate-200">
-                                第 ${gameNum} 局
-                            </span>
+                            <span class="flex items-center gap-1">${gameButtons}</span>
                         </div>
                         ${photoUrl ? `
                             <div class="flex items-center gap-2 self-end sm:self-auto">
@@ -3052,8 +3133,8 @@
                             取消返回
                         </button>
                         
-                        <button type="button" id="ocr-confirm-btn" onclick="confirmAndSaveOcrScores()" class="flex-2 w-full py-3.5 bg-emerald-600 hover:bg-emerald-700 active:scale-98 text-white font-black text-base rounded-2xl transition-all shadow-lg shadow-emerald-600/30 flex items-center justify-center gap-2">
-                            <span>🚀</span> 確認載入【第 ${targetLane} 球道】成績並儲存
+                        <button type="button" id="ocr-confirm-btn" onclick="confirmAndSaveOcrScores()" ${laneUnknown ? 'disabled' : ''} class="flex-2 w-full py-3.5 ${laneUnknown ? 'bg-slate-400 cursor-not-allowed' : 'bg-emerald-600 hover:bg-emerald-700'} active:scale-98 text-white font-black text-base rounded-2xl transition-all shadow-lg shadow-emerald-600/30 flex items-center justify-center gap-2">
+                            <span>🚀</span> ${laneUnknown ? '請先選擇球道' : `確認儲存【第 ${targetLane} 球道・第 ${gameNum} 局】成績`}
                         </button>
                     </div>
 
@@ -3108,7 +3189,12 @@
             if (currentOcrData) {
                 currentOcrData.targetLane = targetLane;
                 currentOcrData.selectedLane = targetLane;
+                currentOcrData.laneUnknown = false;
                 currentOcrData.laneMatched = (currentOcrData.detectedLane === targetLane);
+                if (currentOcrData.gameAuto !== false) {
+                    const sg = clientSuggestGame(lanesData[targetLane] || []);
+                    currentOcrData.selectedGame = sg.game; currentOcrData.gameReason = sg.reason; currentOcrData.gameFull = sg.full; currentOcrData.gameAuto = true;
+                }
 
                 const gameField = `g${currentOcrData.selectedGame || skSelectedGame}`;
                 const newPlayers = (lanesData[targetLane] || []).map((p, idx) => {
@@ -3139,7 +3225,10 @@
             renderScorekeeperPlayers();
         }
 
-        function closeOcrModal() {
+        function closeOcrModal(force = false) {
+            if (!force && currentOcrData && !currentOcrData.saved && (currentOcrData.players || []).some(p => p.score !== '' && p.score !== null && p.score !== undefined)) {
+                if (!confirm('⚠️ 這張照片的成績「尚未儲存」到後台！\n\n按「取消」回去儲存，按「確定」才會放棄。')) return;
+            }
             const modal = document.getElementById('ocr-modal');
             if (modal) modal.classList.add('hidden');
         }
@@ -3488,7 +3577,7 @@
                         : '<span class="text-slate-300">-</span>';
 
                     const identityBadge = hasName 
-                        ? `<span class="px-2 py-0.5 rounded text-xs font-bold ${player.identity === '寶尊眷' ? 'bg-purple-100 text-purple-700 border border-purple-200' : (player.identity === '子女' ? 'bg-amber-100 text-amber-800 border border-amber-200' : (player.identity === '來賓' ? 'bg-rose-100 text-rose-700 border border-rose-200' : 'bg-slate-100 text-slate-600 border border-slate-200'))}">${player.identity || '社友'}</span>`
+                        ? `<span class="px-2 py-0.5 rounded text-xs font-bold ${player.identity === '寶尊眷' ? 'bg-purple-100 text-purple-700 border border-purple-200' : (player.identity === '子女' ? 'bg-amber-100 text-amber-800 border border-amber-200' : (player.identity === '來賓' ? 'bg-rose-100 text-rose-700 border border-rose-200' : 'bg-slate-100 text-slate-600 border border-slate-200'))}">${player.identity === '來賓' ? '來賓・不列入評分' : (player.identity || '社友')}</span>`
                         : '<span class="text-slate-300">-</span>';
 
                     const genderBadge = hasName
@@ -3705,11 +3794,14 @@
                             <button onclick="switchLeaderboardTab('women')" class="px-4 py-2.5 rounded-2xl font-black text-sm transition-all ${lbActiveTab === 'women' ? 'bg-pink-600 text-white shadow-md scale-105' : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'}">
                                 👩 女子個人榜 (每局 +${FEMALE_BONUS})
                             </button>
+                            <button onclick="switchLeaderboardTab('games')" class="px-4 py-2.5 rounded-2xl font-black text-sm transition-all ${lbActiveTab === 'games' ? 'bg-cyan-600 text-white shadow-md scale-105' : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'}">
+                                🎳 單局最高分 (男/女前三)
+                            </button>
                             <button onclick="switchLeaderboardTab('districts')" class="px-4 py-2.5 rounded-2xl font-black text-sm transition-all ${lbActiveTab === 'districts' ? 'bg-indigo-600 text-white shadow-md scale-105' : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'}">
                                 🏛️ 分區團體排名 (Top 7)
                             </button>
                             <button onclick="switchLeaderboardTab('clubs')" class="px-4 py-2.5 rounded-2xl font-black text-sm transition-all ${lbActiveTab === 'clubs' ? 'bg-emerald-600 text-white shadow-md scale-105' : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'}">
-                                🏢 社團團體積分榜
+                                🏢 社團團體積分榜 (前 3 名加總)
                             </button>
                             <button onclick="switchLeaderboardTab('awards')" class="px-4 py-2.5 rounded-2xl font-black text-sm transition-all ${lbActiveTab === 'awards' ? 'bg-purple-600 text-white shadow-md scale-105' : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-100'}">
                                 🎯 特別獎項名單
@@ -3728,6 +3820,8 @@
 
         function switchLeaderboardTab(tab) {
             lbActiveTab = tab;
+            // 重繪整個排行榜畫面，讓上方頁籤的「目前選取」顏色跟著換（舊版只換內容、按鈕顏色不會動）
+            if (currentView === 'leaderboard' && typeof renderCurrentView === 'function') renderCurrentView();
             renderLeaderboard();
         }
 
@@ -3833,7 +3927,7 @@
                                                     <span class="px-2 py-0.5 rounded text-xs font-bold ${p.gender === '女' ? 'bg-pink-100 text-pink-700' : 'bg-blue-100 text-blue-700'}">${p.gender}</span>
                                                 </td>
                                                 <td class="p-3 text-center">
-                                                    <span class="px-2 py-0.5 rounded text-xs font-bold ${p.identity === '寶尊眷' ? 'bg-purple-100 text-purple-700' : (p.identity === '子女' ? 'bg-amber-100 text-amber-800' : (p.identity === '來賓' ? 'bg-rose-100 text-rose-700' : 'bg-slate-100 text-slate-600'))}">${p.identity || '社友'}</span>
+                                                    <span class="px-2 py-0.5 rounded text-xs font-bold ${p.identity === '寶尊眷' ? 'bg-purple-100 text-purple-700' : (p.identity === '子女' ? 'bg-amber-100 text-amber-800' : (p.identity === '來賓' ? 'bg-rose-100 text-rose-700' : 'bg-slate-100 text-slate-600'))}">${p.identity === '來賓' ? '來賓・不列入評分' : (p.identity || '社友')}</span>
                                                 </td>
                                                 <td class="p-3 text-center font-bold text-slate-600 text-xs">${p.club || '<span class="text-slate-400">-</span>'}</td>
                                                 <td class="p-3 text-center font-bold text-slate-700">第 ${p.lane} 道 (P${p.id})</td>
@@ -3993,64 +4087,76 @@
 
                     </div>
                 `;
-            } else if (lbActiveTab === 'clubs') {
-                const clubMap = {};
-                allPlayers.forEach(p => {
-                    if (!p.hasName || !p.club) return;
-                    if (!clubMap[p.club]) {
-                        clubMap[p.club] = {
-                            club: p.club,
-                            totalPlayers: 0,
-                            activePlayers: 0,
-                            scratchSum: 0,
-                            totalSum: 0,
-                            turkeys: 0,
-                            flowers: 0
-                        };
-                    }
-                    clubMap[p.club].totalPlayers++;
-                    if (p.hasPlayed) {
-                        clubMap[p.club].activePlayers++;
-                        clubMap[p.club].scratchSum += p.scratch;
-                        clubMap[p.club].totalSum += p.total;
-                    }
-                    clubMap[p.club].turkeys += p.turkeys;
-                    clubMap[p.club].flowers += p.flowers;
-                });
-
-                const clubList = Object.values(clubMap).sort((a, b) => b.totalSum - a.totalSum);
-
+            } else if (lbActiveTab === 'games') {
+                const groups = computeGameTop3(allPlayers);
+                const medal = r => r === 1 ? '🥇' : (r === 2 ? '🥈' : '🥉');
                 html = `
-                    <div class="bg-white rounded-3xl p-4 sm:p-6 shadow-md border border-slate-200 overflow-hidden">
+                    <div class="bg-white rounded-3xl p-4 sm:p-6 shadow-md border border-slate-200 space-y-3">
+                        <div class="text-xs text-slate-500 font-bold">每一局分別列出男、女選手的最高分、次高分、第 3 高分（以該局原始分數計，不含女子加分；同分並列）。來賓不列入。</div>
+                        <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                            ${[1, 2, 3].map(g => `
+                                <div class="rounded-2xl border border-slate-200 overflow-hidden">
+                                    <div class="bg-cyan-600 text-white font-black text-center py-2.5 text-base">第 ${g} 局</div>
+                                    ${['男', '女'].map(gender => {
+                                        const grp = groups.find(x => x.game === g && x.gender === gender);
+                                        return `
+                                            <div class="p-3 ${gender === '女' ? 'border-t border-slate-200 bg-pink-50/40' : 'bg-blue-50/40'}">
+                                                <div class="text-xs font-black ${gender === '女' ? 'text-pink-700' : 'text-blue-700'} mb-2">${gender === '女' ? '👩 女子組' : '👨 男子組'} <span class="text-slate-400 font-bold">（${grp.total} 人有成績）</span></div>
+                                                ${grp.players.length === 0 ? '<div class="text-xs text-slate-400 font-bold">尚無成績</div>' : grp.players.map(p => `
+                                                    <div class="flex items-center justify-between py-1.5 border-b border-slate-100 last:border-0">
+                                                        <div class="flex items-center gap-2 min-w-0">
+                                                            <span class="text-lg">${medal(p.rank)}</span>
+                                                            <div class="min-w-0">
+                                                                <div class="font-black text-slate-900 text-sm truncate">${p.name || p.nickname}${p.nickname && p.name ? ` <span class="text-slate-500 font-bold text-xs">(${p.nickname})</span>` : ''}</div>
+                                                                <div class="text-[10px] text-slate-500 font-bold truncate">${p.club || ''} ・ 第 ${p.lane} 道</div>
+                                                            </div>
+                                                        </div>
+                                                        <span class="font-black text-2xl ${gender === '女' ? 'text-pink-700' : 'text-blue-700'}">${p.score}</span>
+                                                    </div>
+                                                `).join('')}
+                                            </div>
+                                        `;
+                                    }).join('')}
+                                </div>
+                            `).join('')}
+                        </div>
+                    </div>
+                `;
+            } else if (lbActiveTab === 'clubs') {
+                const { qualified, unqualified } = computeClubTop3Rankings(allPlayers);
+                const clubRow = (c, awarded) => `
+                    <tr class="${awarded ? 'bg-emerald-50/60' : ''} hover:bg-slate-50 transition-colors">
+                        <td class="p-3.5 text-center font-black text-base ${awarded ? 'text-emerald-700' : 'text-slate-500'}">${c.rank ? `#${c.rank}` : '-'}${awarded ? ' 🏆' : ''}</td>
+                        <td class="p-3.5 font-black text-slate-900 text-base">${c.club}</td>
+                        <td class="p-3.5 text-center text-slate-600 font-bold">${c.totalPlayers} 人</td>
+                        <td class="p-3.5 text-center text-slate-600 font-bold">${c.activePlayers} 人</td>
+                        <td class="p-3.5 text-center font-black text-2xl ${c.qualified ? 'text-emerald-700' : 'text-slate-400'}">${c.topTotal}</td>
+                        <td class="p-3.5 text-xs text-slate-700 font-bold leading-relaxed whitespace-normal min-w-[260px]">${c.top.length ? c.top.map(p => `${p.name || p.nickname}${p.gender === '女' ? ' 👩' : ''} <span class="text-emerald-700">${p.total}</span>`).join('、') : '<span class="text-slate-400">尚無成績</span>'}</td>
+                        <td class="p-3.5 text-center text-slate-700 font-bold">${c.allTotal}</td>
+                        <td class="p-3.5 text-center text-amber-700 font-bold">${c.turkeys}</td>
+                        <td class="p-3.5 text-center text-pink-700 font-bold">${c.flowers}</td>
+                    </tr>`;
+                html = `
+                    <div class="bg-white rounded-3xl p-4 sm:p-6 shadow-md border border-slate-200 overflow-hidden space-y-3">
+                        <div class="text-xs text-slate-500 font-bold leading-relaxed">規則：報名達 ${CLUB_TEAM_MIN_PLAYERS} 人的社團，取該社「加分後總分」最高的 ${CLUB_TEAM_TOP_N} 位加總為團體積分，前 ${CLUB_TEAM_AWARD_N} 名得獎（綠底 🏆）。報名未達 ${CLUB_TEAM_MIN_PLAYERS} 人的社團列在下方僅供參考，不參與排名；來賓不列入。</div>
                         <div class="overflow-x-auto touch-scroll-x">
-                            <table class="w-full text-left border-collapse whitespace-nowrap min-w-[1000px]">
+                            <table class="w-full text-left border-collapse whitespace-nowrap min-w-[1100px]">
                                 <thead class="bg-slate-100 text-slate-700 text-xs sm:text-sm font-black border-b border-slate-300">
                                     <tr>
-                                        <th class="p-3.5 text-center w-20">團體名次</th>
-                                        <th class="p-3.5">社團 / 隊伍名稱</th>
+                                        <th class="p-3.5 text-center w-24">團體名次</th>
+                                        <th class="p-3.5">社團名稱</th>
                                         <th class="p-3.5 text-center">報名人數</th>
                                         <th class="p-3.5 text-center">出賽人數</th>
-                                        <th class="p-3.5 text-center text-emerald-700 text-base font-black">團體總分 (含加分)</th>
-                                        <th class="p-3.5 text-center text-slate-700">原分總和</th>
-                                        <th class="p-3.5 text-center text-cyan-700 font-bold">人均平均分</th>
-                                        <th class="p-3.5 text-center text-amber-700">團隊火雞 🦃</th>
-                                        <th class="p-3.5 text-center text-pink-700">團隊霸王花 🌺</th>
+                                        <th class="p-3.5 text-center text-emerald-700 text-base font-black">前 ${CLUB_TEAM_TOP_N} 名加總 (含加分)</th>
+                                        <th class="p-3.5">計入的 ${CLUB_TEAM_TOP_N} 位選手</th>
+                                        <th class="p-3.5 text-center text-slate-700">全社總分</th>
+                                        <th class="p-3.5 text-center text-amber-700">火雞 🦃</th>
+                                        <th class="p-3.5 text-center text-pink-700">霸王花 🌺</th>
                                     </tr>
                                 </thead>
                                 <tbody class="divide-y divide-slate-200 text-sm">
-                                    ${clubList.length === 0 ? '<tr><td colspan="9" class="p-8 text-center text-slate-400 font-bold">目前尚無社團出賽紀錄</td></tr>' : clubList.map((c, idx) => `
-                                        <tr class="hover:bg-slate-50 transition-colors">
-                                            <td class="p-3.5 text-center font-black text-base ${idx === 0 ? 'text-amber-600' : 'text-slate-500'}">#${idx + 1}</td>
-                                            <td class="p-3.5 font-black text-slate-900 text-base">${c.club}</td>
-                                            <td class="p-3.5 text-center text-slate-600 font-bold">${c.totalPlayers} 人</td>
-                                            <td class="p-3.5 text-center text-slate-600 font-bold">${c.activePlayers} 人</td>
-                                            <td class="p-3.5 text-center font-black text-2xl text-emerald-700">${c.totalSum}</td>
-                                            <td class="p-3.5 text-center text-slate-700 font-bold">${c.scratchSum}</td>
-                                            <td class="p-3.5 text-center font-black text-cyan-700 text-lg">${c.activePlayers > 0 ? (c.totalSum / c.activePlayers).toFixed(1) : '0'}</td>
-                                            <td class="p-3.5 text-center text-amber-700 font-bold">${c.turkeys}</td>
-                                            <td class="p-3.5 text-center text-pink-700 font-bold">${c.flowers}</td>
-                                        </tr>
-                                    `).join('')}
+                                    ${qualified.length === 0 ? '<tr><td colspan="9" class="p-8 text-center text-slate-400 font-bold">目前沒有報名達 3 人且有成績的社團</td></tr>' : qualified.map(c => clubRow(c, c.awarded)).join('')}
+                                    ${unqualified.length ? `<tr><td colspan="9" class="p-2.5 bg-slate-100 text-xs font-black text-slate-500">以下社團報名未達 ${CLUB_TEAM_MIN_PLAYERS} 人，不參與團體排名</td></tr>` + unqualified.map(c => clubRow(c, false)).join('') : ''}
                                 </tbody>
                             </table>
                         </div>
@@ -4286,9 +4392,19 @@
                                     </div>
                                 </div>
                                 <div class="col-span-1 sm:col-span-2 lg:col-span-5 pt-2 border-t border-slate-100">
+                                    <label class="block text-xs font-black text-slate-700 mb-1.5 flex items-center gap-1">⚡ 拍照辨識引擎（先用哪一個，另一個失敗時自動備援）</label>
+                                    <div class="flex flex-col sm:flex-row sm:items-center gap-2">
+                                        <select id="setting-ocr-engine" class="bg-slate-50 border-2 border-slate-300 rounded-xl p-2.5 text-sm font-black outline-none">
+                                            <option value="gemini" ${OCR_ENGINE !== 'openai' ? 'selected' : ''}>✨ Google Gemini 2.5 Flash（預設，速度快）</option>
+                                            <option value="openai" ${OCR_ENGINE === 'openai' ? 'selected' : ''}>🧠 OpenAI GPT-4o（較慢，2026-12-05 比賽當天使用）</option>
+                                        </select>
+                                        <span class="text-[11px] text-slate-400">目前：<b class="text-slate-700">${OCR_ENGINE === 'openai' ? 'OpenAI 優先' : 'Gemini 優先'}</b>。改完記得按右下「儲存設定」。</span>
+                                    </div>
+                                </div>
+                                <div class="col-span-1 sm:col-span-2 lg:col-span-5 pt-2 border-t border-slate-100">
                                     <label class="block text-xs font-black text-slate-700 mb-1.5 flex items-center gap-1">🩺 伺服器與 AI 辨識狀態</label>
                                     <div id="ai-status-box" class="min-h-[28px]"><span class="text-xs text-slate-400 font-bold">⏳ 檢查中...</span></div>
-                                    <p class="text-[11px] text-slate-400 mt-1.5">💡 AI 拍照辨識金鑰由大會管理員設定在伺服器（Vercel 環境變數 OPENAI_API_KEY 或 GEMINI_API_KEY，兩個都設時先用 OpenAI、失敗自動換 Gemini），手機端不需要也看不到金鑰。</p>
+                                    <p class="text-[11px] text-slate-400 mt-1.5">💡 AI 拍照辨識金鑰由大會管理員設定在伺服器（Vercel 環境變數 OPENAI_API_KEY 或 GEMINI_API_KEY，兩個都設時依上方「辨識引擎」設定決定先後、失敗自動換另一個），手機端不需要也看不到金鑰。</p>
                                 </div>
                             </div>
                             <div class="flex justify-end pt-2">
