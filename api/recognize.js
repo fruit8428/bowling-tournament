@@ -9,12 +9,13 @@
  */
 const { GoogleGenAI, Type } = require('@google/genai');
 const { send, requirePost, getBody, requireRole, logAction, fetchLane, cleanScore, backupPhoto, getSettingValue } = require('./_lib');
-const { getContext } = require('@vercel/functions');
 
-/** 不必等完成就能回應的工作（寫操作紀錄）：在 Vercel 上交給 waitUntil 背景跑完；本機沒有這個機制就照常等 */
+/** 不必等完成就能回應的工作（寫操作紀錄）：在 Vercel 上交給 waitUntil 背景跑完；本機沒有這個機制就照常等。
+ *  讀取方式與 @vercel/functions 的 getContext 相同（它沒把 getContext 公開匯出，所以自己讀同一個全域符號） */
 function inBackground(promise) {
-    const ctx = getContext();
-    if (ctx && typeof ctx.waitUntil === 'function') { ctx.waitUntil(promise.catch(() => {})); return Promise.resolve(); }
+    const holder = globalThis[Symbol.for('@vercel/request-context')];
+    const ctx = (holder && typeof holder.get === 'function' && holder.get()) || {};
+    if (typeof ctx.waitUntil === 'function') { ctx.waitUntil(promise.catch(() => {})); return Promise.resolve(); }
     return promise;
 }
 
@@ -345,3 +346,4 @@ module.exports = async (req, res) => {
 
 // 供 test/race-hedged-test.js 單元測試使用
 module.exports.raceHedged = raceHedged;
+module.exports.inBackground = inBackground;

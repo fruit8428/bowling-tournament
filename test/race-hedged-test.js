@@ -2,7 +2,7 @@
  * raceHedged 單元測試：模擬多個 AI 模型「交錯啟動、先到先贏」的行為，不需要網路與金鑰。
  * 用法：node test/race-hedged-test.js
  */
-const { raceHedged } = require('../api/recognize.js');
+const { raceHedged, inBackground } = require('../api/recognize.js');
 
 let pass = 0, fail = 0;
 function check(label, cond, detail) {
@@ -92,6 +92,23 @@ const failAfter = (ms, msg) => new Promise((_, reject) => setTimeout(() => rejec
         check('結果來自 B', r === 'B 的結果', r);
         check('A、B 幾乎同時啟動（相差 < 50ms）', started.length >= 2 && started[0][0] === 'A' && started[1][0] === 'B' && started[1][1] - started[0][1] < 50, started);
         check('C 沒有被啟動（B 在 stagger 前就贏了）', !started.some(x => x[0] === 'C'), started);
+    }
+
+    console.log('7. inBackground：沒有 Vercel 環境就照常等待；有 waitUntil 就交給它、立刻返回');
+    {
+        let done = false;
+        await inBackground(wait(80).then(() => { done = true; }));
+        check('本機（無 waitUntil）→ 等到做完才返回', done === true);
+        const SYM = Symbol.for('@vercel/request-context');
+        let handed = null;
+        globalThis[SYM] = { get: () => ({ waitUntil: (p) => { handed = p; } }) };
+        let done2 = false;
+        const t0 = Date.now();
+        await inBackground(wait(200).then(() => { done2 = true; }));
+        check('Vercel（有 waitUntil）→ 立刻返回不等待', done2 === false && Date.now() - t0 < 100);
+        check('工作已交給 waitUntil', handed && typeof handed.then === 'function');
+        delete globalThis[SYM];
+        await wait(250);
     }
 
     console.log(`\n結果：${pass} 通過，${fail} 失敗`);
