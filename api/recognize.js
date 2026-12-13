@@ -1,7 +1,9 @@
 /**
  * POST /api/recognize  { pin, lane, game, image: "data:image/jpeg;base64,..." }
  * 用 AI 視覺模型讀取計分板照片：球道號碼、4 位選手第 10 格最終總分、火雞與霸王花。
- * 引擎順序由後台設定 ocr_engine 決定：gemini（預設，Gemini 3.5 Flash 約 1～3 秒）或 openai（GPT-4o 約 4 秒）；另一個當備援。
+ * 引擎順序由後台設定 ocr_engine 決定：gemini（預設，Gemini 3.5 Flash 約 1～3 秒）或 openai（GPT-4o 約 4 秒）。
+ * 多個模型採「交錯啟動、先到先贏」：主模型 2 秒內沒回應就同時加叫下一個，誰先成功就用誰，
+ * 不再像以前「等主模型 12 秒逾時才換下一個」（2026-12-13 比賽現場因此每張都等 15 秒）。
  * lane / game 可為 0（未選）：球道由 AI 從照片判讀、局數依該球道已登錄成績推斷。
  * 所有金鑰只放在伺服器環境變數，前端完全接觸不到。管理計分員與助理計分員皆可使用。
  */
@@ -17,6 +19,53 @@ function withTimeout(promise, ms, label) {
     let timer;
     const t = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`${label} 逾時（${Math.round(ms / 1000)} 秒）`)), ms); });
     return Promise.race([promise, t]).finally(() => clearTimeout(timer));
+}
+
+/** 主模型等多久沒回應就加叫下一個模型（毫秒）。健康時 3.5-flash 約 1.4 秒就回來，備援幾乎用不到 */
+const HEDGE_STAGGER_MS = 2000;
+
+/**
+ * 「交錯啟動、先到先贏」：先叫第一個模型；它若在 staggerMs 內沒回應，就同時再叫下一個（第一個照跑），
+ * 誰先成功回來就用誰；某個模型直接失敗（例如 503 高流量、404 下架）則不等、立刻啟動下一個。
+ * 全部失敗才 reject（帶最後一個錯誤）。贏家出現後對其餘還在跑的送 abort 訊號，省費用也省函式執行時間。
+ * tasks: [{ label, run: (abortSignal) => Promise<結果> }]
+ */
+function raceHedged(tasks, staggerMs) {
+    return new Promise((resolve, reject) => {
+        if (!tasks.length) return reject(new Error('沒有可用的 AI 模型'));
+        const controllers = [];
+        let next = 0, running = 0, settled = false, lastErr = null, timer = null;
+        const finish = (ok, value) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            controllers.forEach(c => { try { c.abort(); } catch (_) { /* 忽略 */ } });
+            ok ? resolve(value) : reject(value);
+        };
+        const startNext = () => {
+            clearTimeout(timer);
+            if (settled || next >= tasks.length) return;
+            const task = tasks[next++];
+            const ctrl = new AbortController();
+            controllers.push(ctrl);
+            running++;
+            const t0 = Date.now();
+            Promise.resolve().then(() => task.run(ctrl.signal)).then(r => {
+                if (settled) return;                                       // 已有贏家，晚到的結果不用理
+                console.log(`[recognize] ${task.label} 回應 ${Date.now() - t0}ms（勝出，共啟動 ${next} 個模型）`);
+                finish(true, r);
+            }, e => {
+                running--;
+                lastErr = e;
+                if (!ctrl.signal.aborted) console.warn(`[recognize] ${task.label} 失敗 ${Date.now() - t0}ms:`, e && e.message);
+                if (settled) return;
+                if (next < tasks.length) startNext();                       // 直接失敗 → 不等，立刻換下一個
+                else if (running === 0) finish(false, lastErr || new Error('AI 無回應'));
+            });
+            if (next < tasks.length) timer = setTimeout(startNext, staggerMs);   // 沒回應 → 時間到加叫下一個
+        };
+        startNext();
+    });
 }
 
 /** 靜態清單全部失敗時，向 Google 查目前帳號可用的 flash 模型（版本新的優先），避免下次下架又卡住 */
@@ -75,9 +124,10 @@ const OPENAI_MODELS = ['gpt-4o'];
 const GEMINI_MODEL_TIMEOUT_MS = 12000;   // 單一 Gemini 模型最多等 12 秒，不回應就換下一個（之前整體卡到 35 秒才放棄）
 
 /** 呼叫單一 OpenAI 模型 */
-async function recognizeWithOpenAIModel(apiKey, model, base64, mimeType, selectedLane) {
+async function recognizeWithOpenAIModel(apiKey, model, base64, mimeType, selectedLane, signal) {
     const res = await fetch('https://api.openai.com/v1/chat/completions', {
         method: 'POST',
+        signal,
         headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${apiKey}` },
         body: JSON.stringify({
             model,
@@ -102,24 +152,8 @@ async function recognizeWithOpenAIModel(apiKey, model, base64, mimeType, selecte
     return { model: `OpenAI ${model}`, data, raw: text };
 }
 
-async function recognizeWithOpenAI(apiKey, base64, mimeType, selectedLane) {
-    let lastErr = null;
-    for (const model of OPENAI_MODELS) {
-        try {
-            const t0 = Date.now();
-            const r = await recognizeWithOpenAIModel(apiKey, model, base64, mimeType, selectedLane);
-            console.log(`[recognize] ${model} 回應 ${Date.now() - t0}ms`);
-            return r;
-        } catch (e) {
-            lastErr = e;
-            console.warn(`[recognize] ${model} 失敗:`, e.message);
-        }
-    }
-    throw lastErr || new Error('OpenAI 無回應');
-}
-
 /** 呼叫單一 Gemini 模型：先關閉「思考」加速，參數不被接受就不帶再試一次；單一模型最多等 GEMINI_MODEL_TIMEOUT_MS */
-async function recognizeWithGeminiModel(ai, model, base64, mimeType, selectedLane) {
+async function recognizeWithGeminiModel(ai, model, base64, mimeType, selectedLane, signal) {
     const call = (withThinking) => ai.models.generateContent({
         model,
         contents: [{
@@ -130,6 +164,7 @@ async function recognizeWithGeminiModel(ai, model, base64, mimeType, selectedLan
             ]
         }],
         config: Object.assign({
+            abortSignal: signal,
             temperature: 0.1,
             responseMimeType: 'application/json',
             responseSchema: RESPONSE_SCHEMA
@@ -146,30 +181,6 @@ async function recognizeWithGeminiModel(ai, model, base64, mimeType, selectedLan
     if (m) text = m[0];
     const data = JSON.parse(text);
     return { model: `Google ${model}`, data, raw: text };
-}
-
-async function recognizeWithGemini(apiKey, base64, mimeType, selectedLane) {
-    const ai = new GoogleGenAI({ apiKey });
-    let lastErr = null;
-    let candidates = [...MODELS];
-    for (let i = 0; i < candidates.length; i++) {
-        const model = candidates[i];
-        try {
-            const t0 = Date.now();
-            const r = await recognizeWithGeminiModel(ai, model, base64, mimeType, selectedLane);
-            console.log(`[recognize] ${model} 回應 ${Date.now() - t0}ms`);
-            return r;
-        } catch (e) {
-            lastErr = e;
-            console.warn(`[recognize] ${model} 失敗:`, e.message);
-            // 靜態清單用完仍失敗且是「模型不存在」→ 動態查一次可用模型再試
-            if (i === candidates.length - 1 && candidates.length === MODELS.length && /not found|no longer available|NOT_FOUND|404/i.test(e.message)) {
-                const extra = await discoverGeminiModels(ai);
-                if (extra.length) { console.warn('[recognize] 改試動態查到的模型:', extra.join(', ')); candidates = candidates.concat(extra); }
-            }
-        }
-    }
-    throw lastErr || new Error('所有 Gemini 模型皆無回應');
 }
 
 /** 依照球道目前已登錄的分數，推斷這張照片應該是第幾局：第一個「多數有名字的選手都還沒有分數」的局 */
@@ -225,20 +236,24 @@ module.exports = async (req, res) => {
         return send(res, 200, { ok: true, probe: results, enginePref: await getSettingValue('ocr_engine', 'gemini') });
     }
 
-    // 引擎順序由後台設定 ocr_engine 決定（預設 gemini 較快），另一個當備援
+    // 引擎順序由後台設定 ocr_engine 決定（預設 gemini 較快）；所有模型排成一列交錯啟動、先到先贏
     const enginePref = await getSettingValue('ocr_engine', 'gemini');   // 2026-12-05 體檢：Gemini 3.5 Flash 約 1.4 秒且讀數較準，GPT-4o 約 4 秒
-    const engines = [];
-    const useGemini = () => recognizeWithGemini(geminiKey, base64, mimeType, selectedLane);
-    const useOpenAI = () => recognizeWithOpenAI(openaiKey, base64, mimeType, selectedLane);
-    if (enginePref === 'gemini') { if (geminiKey) engines.push(useGemini); if (openaiKey) engines.push(useOpenAI); }
-    else { if (openaiKey) engines.push(useOpenAI); if (geminiKey) engines.push(useGemini); }
+    const ai = geminiKey ? new GoogleGenAI({ apiKey: geminiKey }) : null;
+    const geminiTask = (m) => ({ label: `Google ${m}`, run: (signal) => recognizeWithGeminiModel(ai, m, base64, mimeType, selectedLane, signal) });
+    const geminiTasks = ai ? MODELS.map(geminiTask) : [];
+    const openaiTasks = openaiKey ? OPENAI_MODELS.map(m => ({ label: `OpenAI ${m}`, run: (signal) => recognizeWithOpenAIModel(openaiKey, m, base64, mimeType, selectedLane, signal) })) : [];
+    const tasks = enginePref === 'openai' ? [...openaiTasks, ...geminiTasks] : [...geminiTasks, ...openaiTasks];
 
     const runAI = async () => {
-        let lastErr = null;
-        for (const run of engines) {
-            try { return await withTimeout(run(), 45000, 'AI 辨識'); } catch (e) { lastErr = e; console.warn('[recognize] 引擎失敗:', e.message); }
+        try { return await withTimeout(raceHedged(tasks, HEDGE_STAGGER_MS), 30000, 'AI 辨識'); }
+        catch (e) {
+            // 靜態清單全部失敗（例如模型又被下架）→ 動態查 Google 目前可用的模型再試一輪
+            if (!ai) throw e;
+            const extra = await discoverGeminiModels(ai);
+            if (!extra.length) throw e;
+            console.warn('[recognize] 改試動態查到的模型:', extra.join(', '));
+            return withTimeout(raceHedged(extra.map(geminiTask), HEDGE_STAGGER_MS), 15000, 'AI 辨識（備援模型）');
         }
-        throw lastErr || new Error('AI 無回應');
     };
     // 照片備份與 AI 辨識「同時」進行（之前是先備份再辨識，白白多等幾秒）
     const runBackup = () => backupPhoto({ lane: selectedLane, game: selectedGame, buffer: Buffer.from(base64, 'base64'), mimeType });
@@ -307,3 +322,6 @@ module.exports = async (req, res) => {
         players
     });
 };
+
+// 供 test/race-hedged-test.js 單元測試使用
+module.exports.raceHedged = raceHedged;
