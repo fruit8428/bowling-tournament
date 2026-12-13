@@ -54,15 +54,26 @@ function getBody(req) {
  * 驗證密碼並回傳角色：'admin' | 'assistant' | null
  * 密碼存在 bowling_auth 表，前端讀不到
  */
+// 密碼表在同一個函式實體內快取 30 秒：每次請求都要驗密碼，資料庫一趟往返實測要 0.7 秒，
+// 快取後暖機中的實體幾乎免費。代價是改密碼最多 30 秒後才生效。
+let _authCache = { rows: null, at: 0 };
+const AUTH_CACHE_MS = 30 * 1000;
 async function resolveRole(pin) {
     const clean = String(pin || '').trim();
     if (!clean) return null;
-    const sb = getSupabase();
-    const { data, error } = await sb.from('bowling_auth').select('role, pin');
-    if (error) throw new Error('讀取密碼設定失敗: ' + error.message);
-    const hit = (data || []).find(r => String(r.pin).trim() === clean);
+    let rows = _authCache.rows;
+    if (!rows || Date.now() - _authCache.at > AUTH_CACHE_MS) {
+        const sb = getSupabase();
+        const { data, error } = await sb.from('bowling_auth').select('role, pin');
+        if (error) throw new Error('讀取密碼設定失敗: ' + error.message);
+        rows = data || [];
+        _authCache = { rows, at: Date.now() };
+    }
+    const hit = rows.find(r => String(r.pin).trim() === clean);
     return hit ? hit.role : null;
 }
+/** 密碼有更動時呼叫，讓本實體立刻重新讀取 */
+function clearAuthCache() { _authCache = { rows: null, at: 0 }; }
 
 /**
  * 要求特定權限。allowed 例如 ['admin'] 或 ['admin','assistant']
@@ -149,6 +160,16 @@ async function fetchLane(lane) {
     const { data, error } = await sb.from('bowling_players').select('*').eq('lane', lane).order('player_order');
     if (error) throw new Error(error.message);
     return (data || []).map(rowToPlayer);
+}
+
+/** 一次抓全部選手，依球道分組回傳 { [lane]: players[] }。拍照辨識在 AI 判讀的同時先抓好，AI 讀出球道後就不用再等一趟資料庫 */
+async function fetchAllLanes() {
+    const sb = getSupabase();
+    const { data, error } = await sb.from('bowling_players').select('*').order('lane').order('player_order');
+    if (error) throw new Error(error.message);
+    const lanes = {};
+    for (const row of (data || [])) (lanes[row.lane] = lanes[row.lane] || []).push(rowToPlayer(row));
+    return lanes;
 }
 
 function rowToPlayer(row) {
@@ -287,7 +308,7 @@ async function getSettingValue(key, fallback = '') {
 
 module.exports = {
     getSettingValue,
-    getSupabase, send, requirePost, getBody, resolveRole, requireRole, logAction,
-    cleanScore, cleanCount, cleanText, cleanGender, cleanIdentity, toPlayerRow, fetchLane, rowToPlayer,
+    getSupabase, send, requirePost, getBody, resolveRole, requireRole, clearAuthCache, logAction,
+    cleanScore, cleanCount, cleanText, cleanGender, cleanIdentity, toPlayerRow, fetchLane, fetchAllLanes, rowToPlayer,
     PHOTO_BUCKET, photoKey, photoLabel, parsePhotoKey, backupPhoto, relocatePhoto, deleteAllPhotos
 };

@@ -8,7 +8,7 @@
  * 所有金鑰只放在伺服器環境變數，前端完全接觸不到。管理計分員與助理計分員皆可使用。
  */
 const { GoogleGenAI, Type } = require('@google/genai');
-const { send, requirePost, getBody, requireRole, logAction, fetchLane, cleanScore, backupPhoto, getSettingValue } = require('./_lib');
+const { send, requirePost, getBody, requireRole, logAction, fetchLane, fetchAllLanes, cleanScore, backupPhoto, getSettingValue } = require('./_lib');
 
 /** 不必等完成就能回應的工作（寫操作紀錄）：在 Vercel 上交給 waitUntil 背景跑完；本機沒有這個機制就照常等。
  *  讀取方式與 @vercel/functions 的 getContext 相同（它沒把 getContext 公開匯出，所以自己讀同一個全域符號） */
@@ -274,7 +274,8 @@ module.exports = async (req, res) => {
 
     const tAi = Date.now();
     const timed = (p, key) => p.finally(() => { timing[key] = Date.now() - tAi; });
-    const [aiResult, backupResult] = await Promise.allSettled([timed(runAI(), 'ai'), timed(runBackup(), 'backup')]);
+    // 全部選手名單也同時抓（AI 讀出球道後要用來推斷局數），省掉 AI 之後再等一趟資料庫
+    const [aiResult, backupResult, lanesResult] = await Promise.allSettled([timed(runAI(), 'ai'), timed(runBackup(), 'backup'), timed(fetchAllLanes(), 'lanes')]);
 
     let backup;
     if (backupResult.status === 'fulfilled') backup = { saved: true, path: backupResult.value.path, label: backupResult.value.label, historyPath: backupResult.value.historyPath };
@@ -307,9 +308,10 @@ module.exports = async (req, res) => {
     const flowers = [data.p1_flowers, data.p2_flowers, data.p3_flowers, data.p4_flowers].map(v => Math.max(0, parseInt(v, 10) || 0));
 
     let players = [];
-    const tLane = Date.now();
-    if (detectedLane >= 1) { try { players = await fetchLane(detectedLane); } catch (e) { players = []; } }
-    timing.lane = Date.now() - tLane;
+    if (detectedLane >= 1) {
+        if (lanesResult.status === 'fulfilled') players = lanesResult.value[detectedLane] || [];
+        else { try { players = await fetchLane(detectedLane); } catch (e) { players = []; } }   // 預抓失敗才補查一次
+    }
 
     // 局數：記分員有選就照選的；沒選就依該球道目前成績推斷
     let game = selectedGame, gameAuto = false, gameReason = '依記分員選擇', gameFull = false;

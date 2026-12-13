@@ -2,7 +2,7 @@
  * POST /api/settings  { pin, settings: { event_name, female_bonus_per_game, total_lanes, ocr_enabled, ocr_engine }, admin_pin?, assistant_pin? }
  * 更新公開賽事設定；若有帶 admin_pin / assistant_pin（4~8 位數字）則一併更改密碼。僅限管理計分員。
  */
-const { getSupabase, send, requirePost, getBody, requireRole, logAction, cleanText } = require('./_lib');
+const { getSupabase, send, requirePost, getBody, requireRole, clearAuthCache, logAction, cleanText } = require('./_lib');
 
 module.exports = async (req, res) => {
     if (!requirePost(req, res)) return;
@@ -55,6 +55,7 @@ module.exports = async (req, res) => {
             }
             const { error } = await sb.from('bowling_auth').upsert(pinChanges, { onConflict: 'role' });
             if (error) throw new Error(error.message);
+            clearAuthCache();   // 本實體立刻改用新密碼；其他實體最多 30 秒後跟上
         }
 
         await logAction({ action: 'SETTINGS_SAVE', details: { updates, pinRolesChanged: pinChanges.map(p => p.role) }, role });
