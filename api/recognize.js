@@ -20,9 +20,10 @@ function inBackground(promise) {
     return promise;
 }
 
-// 依序嘗試的模型（第一個失敗就換下一個）。2026-12-05 正式站體檢：3.5-flash 1.4 秒且讀數正確、
-// 3.5-flash-lite 2.9 秒、3.1-flash-lite 1.3 秒；3.8 / 3.7 / 3.6-flash 皆 12 秒無回應，2.x 系列已下架
-const MODELS = ['gemini-3.5-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
+// Gemini 模型順序。2026-12-05 體檢 3.5-flash 1.4 秒最佳；但 2026-12-13 三次體檢 3.5-flash 皆 12 秒逾時、
+// 3.5-flash-lite 503，只有 3.1-flash-lite（1.7～2.6 秒）穩定，故改排第一。3.8 / 3.7 / 3.6-flash 無回應，2.x 已下架。
+// 注意：目前 Gemini 金鑰是免費層（每模型每天 20 次），只當備援。
+const MODELS = ['gemini-3.1-flash-lite', 'gemini-3.5-flash', 'gemini-3.5-flash-lite'];
 
 /** 給 AI 的等待上限：超過就放棄，避免卡到 Vercel 60 秒上限 */
 function withTimeout(promise, ms, label) {
@@ -133,8 +134,9 @@ const RESPONSE_SCHEMA = {
 };
 
 const OPENAI_MODELS = ['gpt-4o'];
-/** Claude 模型（Anthropic）：由準到快排序；體檢後再依秒數調整順序 */
-const CLAUDE_MODELS = ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'];
+/** Claude 模型（Anthropic）。2026-12-13 正式站體檢三次、讀數全對：Sonnet 5.5 2.2～3.2 秒最快，
+ *  Opus 5.5 3.5～4.9 秒，Haiku 5.5 反而 3.3～4.5 秒；故 Sonnet 與 Opus 先同時出發，Haiku 殿後 */
+const CLAUDE_MODELS = ['claude-sonnet-5-5', 'claude-opus-5-5', 'claude-haiku-5-5'];
 /** Claude 結構化輸出的 JSON Schema（與 Gemini 的 RESPONSE_SCHEMA 同欄位） */
 const CLAUDE_SCHEMA = (() => {
     const intOrNull = { anyOf: [{ type: 'integer' }, { type: 'null' }] };
