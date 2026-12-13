@@ -80,6 +80,20 @@ const failAfter = (ms, msg) => new Promise((_, reject) => setTimeout(() => rejec
         check('A 收到 abort', aborted === true);
     }
 
+    console.log('6. initialParallel=2 → 前兩個模型同時出發，第三個等 stagger 才補');
+    {
+        const started = [];
+        const t0 = Date.now();
+        const r = await raceHedged([
+            { label: 'A', run: (signal) => { started.push(['A', Date.now() - t0]); return wait(5000, 'A', signal).catch(() => 'x'); } },
+            { label: 'B', run: () => { started.push(['B', Date.now() - t0]); return wait(150, 'B 的結果'); } },
+            { label: 'C', run: () => { started.push(['C', Date.now() - t0]); return wait(10, 'C'); } }
+        ], 1000, 2);
+        check('結果來自 B', r === 'B 的結果', r);
+        check('A、B 幾乎同時啟動（相差 < 50ms）', started.length >= 2 && started[0][0] === 'A' && started[1][0] === 'B' && started[1][1] - started[0][1] < 50, started);
+        check('C 沒有被啟動（B 在 stagger 前就贏了）', !started.some(x => x[0] === 'C'), started);
+    }
+
     console.log(`\n結果：${pass} 通過，${fail} 失敗`);
     process.exit(fail ? 1 : 0);
 })();

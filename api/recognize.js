@@ -9,6 +9,14 @@
  */
 const { GoogleGenAI, Type } = require('@google/genai');
 const { send, requirePost, getBody, requireRole, logAction, fetchLane, cleanScore, backupPhoto, getSettingValue } = require('./_lib');
+const { getContext } = require('@vercel/functions');
+
+/** 不必等完成就能回應的工作（寫操作紀錄）：在 Vercel 上交給 waitUntil 背景跑完；本機沒有這個機制就照常等 */
+function inBackground(promise) {
+    const ctx = getContext();
+    if (ctx && typeof ctx.waitUntil === 'function') { ctx.waitUntil(promise.catch(() => {})); return Promise.resolve(); }
+    return promise;
+}
 
 // 依序嘗試的模型（第一個失敗就換下一個）。2026-12-05 正式站體檢：3.5-flash 1.4 秒且讀數正確、
 // 3.5-flash-lite 2.9 秒、3.1-flash-lite 1.3 秒；3.8 / 3.7 / 3.6-flash 皆 12 秒無回應，2.x 系列已下架
@@ -21,8 +29,10 @@ function withTimeout(promise, ms, label) {
     return Promise.race([promise, t]).finally(() => clearTimeout(timer));
 }
 
-/** 主模型等多久沒回應就加叫下一個模型（毫秒）。健康時 3.5-flash 約 1.4 秒就回來，備援幾乎用不到 */
-const HEDGE_STAGGER_MS = 2000;
+/** 一開始就同時叫幾個模型；之後每隔多少毫秒沒結果就再加叫一個。2026-12-13 實測主模型常 503 或卡住，
+ *  只叫一個再等 2 秒才補第二個仍要 5～6 秒，改成兩個同時出發、1.5 秒補第三個（多花的 token 很便宜） */
+const HEDGE_INITIAL_PARALLEL = 2;
+const HEDGE_STAGGER_MS = 1500;
 
 /**
  * 「交錯啟動、先到先贏」：先叫第一個模型；它若在 staggerMs 內沒回應，就同時再叫下一個（第一個照跑），
@@ -30,7 +40,7 @@ const HEDGE_STAGGER_MS = 2000;
  * 全部失敗才 reject（帶最後一個錯誤）。贏家出現後對其餘還在跑的送 abort 訊號，省費用也省函式執行時間。
  * tasks: [{ label, run: (abortSignal) => Promise<結果> }]
  */
-function raceHedged(tasks, staggerMs) {
+function raceHedged(tasks, staggerMs, initialParallel = 1) {
     return new Promise((resolve, reject) => {
         if (!tasks.length) return reject(new Error('沒有可用的 AI 模型'));
         const controllers = [];
@@ -64,7 +74,7 @@ function raceHedged(tasks, staggerMs) {
             });
             if (next < tasks.length) timer = setTimeout(startNext, staggerMs);   // 沒回應 → 時間到加叫下一個
         };
-        startNext();
+        for (let i = 0; i < Math.max(1, initialParallel); i++) startNext();   // 一開始同時出發的模型數
     });
 }
 
@@ -199,9 +209,12 @@ function suggestGame(players) {
 module.exports = async (req, res) => {
     if (!requirePost(req, res)) return;
     const body = getBody(req);
+    const startedAt = Date.now();
+    const timing = {};   // 各階段毫秒數，回傳給前端也寫進紀錄，方便日後查慢在哪
+    const enginePrefPromise = getSettingValue('ocr_engine', 'gemini');   // 與驗證密碼同時查，省一趟資料庫往返
     const role = await requireRole(req, res, body, ['admin', 'assistant']);
     if (!role) return;
-    const startedAt = Date.now();
+    timing.auth = Date.now() - startedAt;
 
     const openaiKey = process.env.OPENAI_API_KEY || process.env.OPENAI_KEY;
     const geminiKey = process.env.GEMINI_API_KEY || process.env.GEMINI_KEY;
@@ -237,7 +250,7 @@ module.exports = async (req, res) => {
     }
 
     // 引擎順序由後台設定 ocr_engine 決定（預設 gemini 較快）；所有模型排成一列交錯啟動、先到先贏
-    const enginePref = await getSettingValue('ocr_engine', 'gemini');   // 2026-12-05 體檢：Gemini 3.5 Flash 約 1.4 秒且讀數較準，GPT-4o 約 4 秒
+    const enginePref = await enginePrefPromise;   // 2026-12-05 體檢：Gemini 3.5 Flash 約 1.4 秒且讀數較準，GPT-4o 約 4 秒
     const ai = geminiKey ? new GoogleGenAI({ apiKey: geminiKey }) : null;
     const geminiTask = (m) => ({ label: `Google ${m}`, run: (signal) => recognizeWithGeminiModel(ai, m, base64, mimeType, selectedLane, signal) });
     const geminiTasks = ai ? MODELS.map(geminiTask) : [];
@@ -245,20 +258,22 @@ module.exports = async (req, res) => {
     const tasks = enginePref === 'openai' ? [...openaiTasks, ...geminiTasks] : [...geminiTasks, ...openaiTasks];
 
     const runAI = async () => {
-        try { return await withTimeout(raceHedged(tasks, HEDGE_STAGGER_MS), 30000, 'AI 辨識'); }
+        try { return await withTimeout(raceHedged(tasks, HEDGE_STAGGER_MS, HEDGE_INITIAL_PARALLEL), 30000, 'AI 辨識'); }
         catch (e) {
             // 靜態清單全部失敗（例如模型又被下架）→ 動態查 Google 目前可用的模型再試一輪
             if (!ai) throw e;
             const extra = await discoverGeminiModels(ai);
             if (!extra.length) throw e;
             console.warn('[recognize] 改試動態查到的模型:', extra.join(', '));
-            return withTimeout(raceHedged(extra.map(geminiTask), HEDGE_STAGGER_MS), 15000, 'AI 辨識（備援模型）');
+            return withTimeout(raceHedged(extra.map(geminiTask), HEDGE_STAGGER_MS, HEDGE_INITIAL_PARALLEL), 15000, 'AI 辨識（備援模型）');
         }
     };
     // 照片備份與 AI 辨識「同時」進行（之前是先備份再辨識，白白多等幾秒）
     const runBackup = () => backupPhoto({ lane: selectedLane, game: selectedGame, buffer: Buffer.from(base64, 'base64'), mimeType });
 
-    const [aiResult, backupResult] = await Promise.allSettled([runAI(), runBackup()]);
+    const tAi = Date.now();
+    const timed = (p, key) => p.finally(() => { timing[key] = Date.now() - tAi; });
+    const [aiResult, backupResult] = await Promise.allSettled([timed(runAI(), 'ai'), timed(runBackup(), 'backup')]);
 
     let backup;
     if (backupResult.status === 'fulfilled') backup = { saved: true, path: backupResult.value.path, label: backupResult.value.label, historyPath: backupResult.value.historyPath };
@@ -291,7 +306,9 @@ module.exports = async (req, res) => {
     const flowers = [data.p1_flowers, data.p2_flowers, data.p3_flowers, data.p4_flowers].map(v => Math.max(0, parseInt(v, 10) || 0));
 
     let players = [];
+    const tLane = Date.now();
     if (detectedLane >= 1) { try { players = await fetchLane(detectedLane); } catch (e) { players = []; } }
+    timing.lane = Date.now() - tLane;
 
     // 局數：記分員有選就照選的；沒選就依該球道目前成績推斷
     let game = selectedGame, gameAuto = false, gameReason = '依記分員選擇', gameFull = false;
@@ -301,13 +318,16 @@ module.exports = async (req, res) => {
     }
 
     const elapsed = Date.now() - startedAt;
-    await logAction({ lane: detectedLane || null, action: 'AI_RECOGNIZE', details: `model=${model} game=${game}${gameAuto ? '(auto)' : ''} lane=${detectedLane}${laneFromPhoto ? '(photo)' : '(selected)'} scores=${scores.join(',')} photo=${backup.path || 'none'} ${elapsed}ms raw=${raw}`, role });
+    timing.total = elapsed;
+    // 操作紀錄改在背景寫，不讓記分員多等一趟資料庫往返
+    await inBackground(logAction({ lane: detectedLane || null, action: 'AI_RECOGNIZE', details: `model=${model} game=${game}${gameAuto ? '(auto)' : ''} lane=${detectedLane}${laneFromPhoto ? '(photo)' : '(selected)'} scores=${scores.join(',')} photo=${backup.path || 'none'} ${elapsed}ms timing=${JSON.stringify(timing)} raw=${raw}`, role }));
 
     return send(res, 200, {
         ok: true,
         backup,
         engine: model,
         elapsedMs: elapsed,
+        timing,
         detectedLane,                       // 0 = AI 與記分員都沒給球道
         laneFromPhoto,
         selectedLane,
