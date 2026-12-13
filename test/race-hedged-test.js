@@ -121,6 +121,10 @@ const failAfter = (ms, msg) => new Promise((_, reject) => setTimeout(() => rejec
         check('Haiku 不帶 fallbacks（不支援）', h.fallbacks === undefined && h.betas === undefined);
         check('不支援的圖片格式改標 image/jpeg', h.messages[0].content[0].source.media_type === 'image/jpeg');
         check('有選球道時提示詞含該球道號', /填 12/.test(h.messages[0].content[1].text));
+        const s2 = buildClaudeRequest('claude-sonnet-5-5', 'AAAA', 'image/jpeg', 0, { noThinking: true });
+        const h2 = buildClaudeRequest('claude-haiku-5-5', 'AAAA', 'image/jpeg', 0, { noThinking: true });
+        const o2 = buildClaudeRequest('claude-opus-5-5', 'AAAA', 'image/jpeg', 0, { noThinking: true });
+        check('不思考：Sonnet 用 between_tools、Haiku 用 disabled、Opus 不帶', s2.thinking.type === 'between_tools' && h2.thinking.type === 'disabled' && o2.thinking === undefined);
     }
 
     console.log(`\n結果：${pass} 通過，${fail} 失敗`);

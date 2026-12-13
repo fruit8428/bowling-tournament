@@ -149,7 +149,7 @@ const CLAUDE_SCHEMA = (() => {
 const CLAUDE_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
 
 /** 組出送給 Claude 的請求內容（拆出來方便單元測試，不需金鑰） */
-function buildClaudeRequest(model, base64, mimeType, selectedLane) {
+function buildClaudeRequest(model, base64, mimeType, selectedLane, opts = {}) {
     const req = {
         model,
         max_tokens: 4096,                                   // 輸出只是一小段 JSON，但自適應思考的 token 也算在內，留寬一點
@@ -164,13 +164,18 @@ function buildClaudeRequest(model, base64, mimeType, selectedLane) {
     };
     // Opus / Sonnet 5.5 若被安全分類器拒絕，由伺服器端自動改用備援模型完成（Haiku 5.5 不支援此參數）
     if (/opus|sonnet/.test(model)) { req.betas = ['server-side-fallback-2026-07-01']; req.fallbacks = 'default'; }
+    // 關閉思考（體檢用，看能快多少）：Sonnet 5.5 只能用 between_tools、Haiku 5.5 可 disabled（都限 effort high 以下）；Opus 5.5 不能關
+    if (opts.noThinking) {
+        if (/sonnet/.test(model)) req.thinking = { type: 'between_tools' };
+        else if (/haiku/.test(model)) req.thinking = { type: 'disabled' };
+    }
     return req;
 }
 
 /** 呼叫單一 Claude 模型 */
-async function recognizeWithClaudeModel(apiKey, model, base64, mimeType, selectedLane, signal) {
+async function recognizeWithClaudeModel(apiKey, model, base64, mimeType, selectedLane, signal, opts = {}) {
     const client = new Anthropic({ apiKey, maxRetries: 0, timeout: 25000 });   // 不自動重試：備援交給 raceHedged 處理
-    const res = await client.beta.messages.create(buildClaudeRequest(model, base64, mimeType, selectedLane), { signal });
+    const res = await client.beta.messages.create(buildClaudeRequest(model, base64, mimeType, selectedLane, opts), { signal });
     if (res.stop_reason === 'refusal') throw new Error(`${model} 拒絕處理這張照片${res.stop_details && res.stop_details.explanation ? '：' + res.stop_details.explanation : ''}`);
     let text = (res.content || []).filter(b => b.type === 'text').map(b => b.text).join('').trim();
     const m = text.match(/\{[\s\S]*\}/);
@@ -288,7 +293,10 @@ module.exports = async (req, res) => {
             try { const r = await withTimeout(fn(), 25000, label); results.push({ model: label, ok: true, ms: Date.now() - t0, lane: r.data.lane, scores: [r.data.p1_score, r.data.p2_score, r.data.p3_score, r.data.p4_score] }); }
             catch (e) { results.push({ model: label, ok: false, ms: Date.now() - t0, error: String(e.message).slice(0, 200) }); }
         };
-        if (anthropicKey) for (const m of CLAUDE_MODELS) await tryOne(`Anthropic ${m}`, () => recognizeWithClaudeModel(anthropicKey, m, base64, mimeType, selectedLane));
+        if (anthropicKey) {
+            for (const m of CLAUDE_MODELS) await tryOne(`Anthropic ${m}`, () => recognizeWithClaudeModel(anthropicKey, m, base64, mimeType, selectedLane));
+            for (const m of CLAUDE_MODELS.filter(x => /sonnet|haiku/.test(x))) await tryOne(`Anthropic ${m} (不思考)`, () => recognizeWithClaudeModel(anthropicKey, m, base64, mimeType, selectedLane, undefined, { noThinking: true }));
+        }
         if (openaiKey) for (const m of OPENAI_MODELS) await tryOne(`OpenAI ${m}`, () => recognizeWithOpenAIModel(openaiKey, m, base64, mimeType, selectedLane));
         if (geminiKey) {
             const ai = new GoogleGenAI({ apiKey: geminiKey });
