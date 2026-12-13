@@ -519,7 +519,7 @@
         let PLAYERS_PER_LANE = 4;
         let FEMALE_BONUS = 12;              // 女子「每局」加分（比賽辦法：不分年齡，每局加 12 分）
         let OCR_ENABLED = true;             // 拍照辨識登錄：預設開啟，由管理後台開關（設定鍵 ocr_enabled，'0' 關閉）
-        let OCR_ENGINE = 'gemini';          // 拍照辨識引擎順序：gemini（Gemini 3.5 Flash，預設）或 openai（GPT-4o），另一個自動備援
+        let OCR_ENGINE = 'gemini';          // 拍照辨識優先引擎：gemini（預設）/ openai / claude，其餘引擎自動備援
         let EVENT_NAME = '保齡球聯誼賽';
         let currentOcrFile = null;
 
@@ -683,7 +683,7 @@
                 if (!isNaN(n) && n >= 1 && n <= 60) TOTAL_LANES = n;
             }
             if (settings.ocr_enabled !== undefined) OCR_ENABLED = String(settings.ocr_enabled) !== '0';
-            if (settings.ocr_engine !== undefined) OCR_ENGINE = String(settings.ocr_engine) === 'openai' ? 'openai' : 'gemini';
+            if (settings.ocr_engine !== undefined) OCR_ENGINE = ['openai', 'claude'].includes(String(settings.ocr_engine)) ? String(settings.ocr_engine) : 'gemini';
             document.title = `${EVENT_NAME} — 即時計分看板`;
         }
 
@@ -4432,13 +4432,14 @@
                                     </div>
                                 </div>
                                 <div class="col-span-1 sm:col-span-2 lg:col-span-5 pt-2 border-t border-slate-100">
-                                    <label class="block text-xs font-black text-slate-700 mb-1.5 flex items-center gap-1">⚡ 拍照辨識引擎（先用哪一個，另一個失敗時自動備援）</label>
+                                    <label class="block text-xs font-black text-slate-700 mb-1.5 flex items-center gap-1">⚡ 拍照辨識優先引擎（多個模型同時出發、先到先贏；其餘引擎自動備援）</label>
                                     <div class="flex flex-col sm:flex-row sm:items-center gap-2">
                                         <select id="setting-ocr-engine" class="bg-slate-50 border-2 border-slate-300 rounded-xl p-2.5 text-sm font-black outline-none">
-                                            <option value="gemini" ${OCR_ENGINE !== 'openai' ? 'selected' : ''}>✨ Google Gemini 3.5 Flash（預設；2026-12-05 實測約 1～3 秒，讀數較準）</option>
-                                            <option value="openai" ${OCR_ENGINE === 'openai' ? 'selected' : ''}>🧠 OpenAI GPT-4o（實測約 4 秒；比賽當天使用的引擎）</option>
+                                            <option value="gemini" ${!['openai', 'claude'].includes(OCR_ENGINE) ? 'selected' : ''}>✨ Google Gemini 3.5 Flash（預設；約 1～3 秒；免費層每模型每天僅 20 次）</option>
+                                            <option value="claude" ${OCR_ENGINE === 'claude' ? 'selected' : ''}>🟠 Anthropic Claude（Opus / Sonnet / Haiku 5.5；需設定 ANTHROPIC_API_KEY）</option>
+                                            <option value="openai" ${OCR_ENGINE === 'openai' ? 'selected' : ''}>🧠 OpenAI GPT-4o（約 4 秒；2026-12-05 比賽當天實際使用的引擎）</option>
                                         </select>
-                                        <span class="text-[11px] text-slate-400">目前：<b class="text-slate-700">${OCR_ENGINE === 'openai' ? 'OpenAI 優先' : 'Gemini 優先'}</b>。改完記得按右下「儲存設定」。</span>
+                                        <span class="text-[11px] text-slate-400">目前：<b class="text-slate-700">${OCR_ENGINE === 'openai' ? 'OpenAI 優先' : OCR_ENGINE === 'claude' ? 'Claude 優先' : 'Gemini 優先'}</b>。改完記得按右下「儲存設定」。</span>
                                     </div>
                                 </div>
                                 <div class="col-span-1 sm:col-span-2 lg:col-span-5 pt-2 border-t border-slate-100">

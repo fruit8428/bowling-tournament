@@ -2,7 +2,7 @@
  * raceHedged 單元測試：模擬多個 AI 模型「交錯啟動、先到先贏」的行為，不需要網路與金鑰。
  * 用法：node test/race-hedged-test.js
  */
-const { raceHedged, inBackground } = require('../api/recognize.js');
+const { raceHedged, inBackground, buildClaudeRequest } = require('../api/recognize.js');
 
 let pass = 0, fail = 0;
 function check(label, cond, detail) {
@@ -109,6 +109,18 @@ const failAfter = (ms, msg) => new Promise((_, reject) => setTimeout(() => rejec
         check('工作已交給 waitUntil', handed && typeof handed.then === 'function');
         delete globalThis[SYM];
         await wait(250);
+    }
+
+    console.log('8. buildClaudeRequest：Claude 請求內容（不需金鑰）');
+    {
+        const r = buildClaudeRequest('claude-opus-5-5', 'AAAA', 'image/jpeg', 0);
+        check('模型與圖片正確帶入', r.model === 'claude-opus-5-5' && r.messages[0].content[0].source.data === 'AAAA' && r.messages[0].content[0].source.media_type === 'image/jpeg');
+        check('低 effort + JSON Schema 結構化輸出', r.output_config.effort === 'low' && r.output_config.format.type === 'json_schema' && r.output_config.format.schema.required.includes('p4_score'));
+        check('Opus 帶 server-side fallback', r.fallbacks === 'default' && r.betas[0] === 'server-side-fallback-2026-07-01');
+        const h = buildClaudeRequest('claude-haiku-5-5', 'AAAA', 'image/heic', 12);
+        check('Haiku 不帶 fallbacks（不支援）', h.fallbacks === undefined && h.betas === undefined);
+        check('不支援的圖片格式改標 image/jpeg', h.messages[0].content[0].source.media_type === 'image/jpeg');
+        check('有選球道時提示詞含該球道號', /填 12/.test(h.messages[0].content[1].text));
     }
 
     console.log(`\n結果：${pass} 通過，${fail} 失敗`);

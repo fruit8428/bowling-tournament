@@ -8,6 +8,7 @@
  * 所有金鑰只放在伺服器環境變數，前端完全接觸不到。管理計分員與助理計分員皆可使用。
  */
 const { GoogleGenAI, Type } = require('@google/genai');
+const Anthropic = require('@anthropic-ai/sdk');
 const { send, requirePost, getBody, requireRole, logAction, fetchLane, fetchAllLanes, cleanScore, backupPhoto, getSettingValue } = require('./_lib');
 
 /** 不必等完成就能回應的工作（寫操作紀錄）：在 Vercel 上交給 waitUntil 背景跑完；本機沒有這個機制就照常等。
@@ -132,6 +133,49 @@ const RESPONSE_SCHEMA = {
 };
 
 const OPENAI_MODELS = ['gpt-4o'];
+/** Claude 模型（Anthropic）：由準到快排序；體檢後再依秒數調整順序 */
+const CLAUDE_MODELS = ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5'];
+/** Claude 結構化輸出的 JSON Schema（與 Gemini 的 RESPONSE_SCHEMA 同欄位） */
+const CLAUDE_SCHEMA = (() => {
+    const intOrNull = { anyOf: [{ type: 'integer' }, { type: 'null' }] };
+    const props = { lane: intOrNull };
+    for (let i = 1; i <= 4; i++) { props[`p${i}_score`] = intOrNull; props[`p${i}_turkeys`] = { type: 'integer' }; props[`p${i}_flowers`] = { type: 'integer' }; }
+    props.confidence = { type: 'number' };
+    props.description = { type: 'string' };
+    return { type: 'object', properties: props, required: Object.keys(props), additionalProperties: false };
+})();
+const CLAUDE_IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
+
+/** 組出送給 Claude 的請求內容（拆出來方便單元測試，不需金鑰） */
+function buildClaudeRequest(model, base64, mimeType, selectedLane) {
+    const req = {
+        model,
+        max_tokens: 4096,                                   // 輸出只是一小段 JSON，但自適應思考的 token 也算在內，留寬一點
+        output_config: { effort: 'low', format: { type: 'json_schema', schema: CLAUDE_SCHEMA } },   // 讀大字數字不需要深思，低 effort 最快
+        messages: [{
+            role: 'user',
+            content: [
+                { type: 'image', source: { type: 'base64', media_type: CLAUDE_IMAGE_TYPES.includes(mimeType) ? mimeType : 'image/jpeg', data: base64 } },
+                { type: 'text', text: buildPrompt(selectedLane) }
+            ]
+        }]
+    };
+    // Opus / Sonnet 5.5 若被安全分類器拒絕，由伺服器端自動改用備援模型完成（Haiku 5.5 不支援此參數）
+    if (/opus|sonnet/.test(model)) { req.betas = ['server-side-fallback-2026-07-01']; req.fallbacks = 'default'; }
+    return req;
+}
+
+/** 呼叫單一 Claude 模型 */
+async function recognizeWithClaudeModel(apiKey, model, base64, mimeType, selectedLane, signal) {
+    const client = new Anthropic({ apiKey, maxRetries: 0, timeout: 25000 });   // 不自動重試：備援交給 raceHedged 處理
+    const res = await client.beta.messages.create(buildClaudeRequest(model, base64, mimeType, selectedLane), { signal });
+    if (res.stop_reason === 'refusal') throw new Error(`${model} 拒絕處理這張照片${res.stop_details && res.stop_details.explanation ? '：' + res.stop_details.explanation : ''}`);
+    let text = (res.content || []).filter(b => b.type === 'text').map(b => b.text).join('').trim();
+    const m = text.match(/\{[\s\S]*\}/);
+    if (m) text = m[0];
+    const data = JSON.parse(text);
+    return { model: `Anthropic ${res.model || model}`, data, raw: text };
+}
 const GEMINI_MODEL_TIMEOUT_MS = 12000;   // 單一 Gemini 模型最多等 12 秒，不回應就換下一個（之前整體卡到 35 秒才放棄）
 
 /** 呼叫單一 OpenAI 模型 */
@@ -219,6 +263,7 @@ module.exports = async (req, res) => {
 
     const openaiKey = process.env.OPENAI_API_KEY || process.env.OPENAI_KEY;
     const geminiKey = process.env.GEMINI_API_KEY || process.env.GEMINI_KEY;
+    const anthropicKey = process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_KEY;
 
     // 球道與局數現在都可以不選：0 代表「請 AI / 系統判斷」
     const selectedLane = Math.max(0, parseInt(body.lane, 10) || 0);
@@ -230,7 +275,7 @@ module.exports = async (req, res) => {
     const base64 = match[2];
     if (base64.length > 6 * 1024 * 1024) return send(res, 413, { ok: false, error: '照片太大，請重新拍攝（系統會自動壓縮，若仍過大請換較低解析度）' });
 
-    if (!openaiKey && !geminiKey) return send(res, 503, { ok: false, error: '伺服器尚未設定 AI 金鑰（OPENAI_API_KEY 或 GEMINI_API_KEY），無法使用拍照辨識，請改用手動輸入。' });
+    if (!openaiKey && !geminiKey && !anthropicKey) return send(res, 503, { ok: false, error: '伺服器尚未設定 AI 金鑰（GEMINI_API_KEY / OPENAI_API_KEY / ANTHROPIC_API_KEY 任一），無法使用拍照辨識，請改用手動輸入。' });
 
     // 管理者體檢模式：逐一測每個模型對這張照片的回應時間與讀數，不備份、不寫紀錄
     if (body.mode === 'probe') {
@@ -241,6 +286,7 @@ module.exports = async (req, res) => {
             try { const r = await withTimeout(fn(), 25000, label); results.push({ model: label, ok: true, ms: Date.now() - t0, lane: r.data.lane, scores: [r.data.p1_score, r.data.p2_score, r.data.p3_score, r.data.p4_score] }); }
             catch (e) { results.push({ model: label, ok: false, ms: Date.now() - t0, error: String(e.message).slice(0, 200) }); }
         };
+        if (anthropicKey) for (const m of CLAUDE_MODELS) await tryOne(`Anthropic ${m}`, () => recognizeWithClaudeModel(anthropicKey, m, base64, mimeType, selectedLane));
         if (openaiKey) for (const m of OPENAI_MODELS) await tryOne(`OpenAI ${m}`, () => recognizeWithOpenAIModel(openaiKey, m, base64, mimeType, selectedLane));
         if (geminiKey) {
             const ai = new GoogleGenAI({ apiKey: geminiKey });
@@ -256,7 +302,10 @@ module.exports = async (req, res) => {
     const geminiTask = (m) => ({ label: `Google ${m}`, run: (signal) => recognizeWithGeminiModel(ai, m, base64, mimeType, selectedLane, signal) });
     const geminiTasks = ai ? MODELS.map(geminiTask) : [];
     const openaiTasks = openaiKey ? OPENAI_MODELS.map(m => ({ label: `OpenAI ${m}`, run: (signal) => recognizeWithOpenAIModel(openaiKey, m, base64, mimeType, selectedLane, signal) })) : [];
-    const tasks = enginePref === 'openai' ? [...openaiTasks, ...geminiTasks] : [...geminiTasks, ...openaiTasks];
+    const claudeTasks = anthropicKey ? CLAUDE_MODELS.map(m => ({ label: `Anthropic ${m}`, run: (signal) => recognizeWithClaudeModel(anthropicKey, m, base64, mimeType, selectedLane, signal) })) : [];
+    const byEngine = { gemini: geminiTasks, openai: openaiTasks, claude: claudeTasks };
+    const order = [enginePref, ...Object.keys(byEngine).filter(k => k !== enginePref)];   // 偏好的引擎排前面，其餘接在後面當備援
+    const tasks = order.flatMap(k => byEngine[k] || []);
 
     const runAI = async () => {
         try { return await withTimeout(raceHedged(tasks, HEDGE_STAGGER_MS, HEDGE_INITIAL_PARALLEL), 30000, 'AI 辨識'); }
@@ -348,4 +397,5 @@ module.exports = async (req, res) => {
 
 // 供 test/race-hedged-test.js 單元測試使用
 module.exports.raceHedged = raceHedged;
+module.exports.buildClaudeRequest = buildClaudeRequest;
 module.exports.inBackground = inBackground;

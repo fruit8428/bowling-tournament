@@ -10,6 +10,7 @@
     "check": "node --check api/_lib.js && for f in api/*.js; do node --check $f || exit 1; done && echo OK"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.20.0",
     "@google/genai": "^1.30.0",
     "@supabase/supabase-js": "^2.118.0"
   }
